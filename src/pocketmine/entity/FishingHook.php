@@ -172,31 +172,25 @@ class FishingHook extends Projectile{
                 parent::spawnTo($player);
         }
 
-        /**
-         * Spawn metadata with the owner folded in, so the client's
-         * FishHookRenderer draws the reel line from that player's rod to
-         * this bobber. Without an owner every protocol renders a bare hook.
-         *
-         * 0.16/1.0/1.1 carry it as metadata key 5 (DATA_OWNER_EID, long;
-         * src16/src107/src115). The 0.14/0.15 wires never documented the
-         * slot: key 5 is still sent there as a best-effort, and 0.15 also
-         * gets DATA_LEAD_HOLDER (23) pointing at the caster - the era's
-         * only synced "a line runs from me to entity X" property, which
-         * the 0.16 table generalised into the dedicated owner key.
-         *
-         * @param Player $player
-         *
-         * @return array
-         */
         private function buildSpawnMetadata(Player $player){
                 $metadata = $this->dataProperties;
 
                 if($this->shootingEntity instanceof Entity){
-                        $ownerEid = $this->shootingEntity->getId();
-                        $metadata[Entity::DATA_OWNER_EID] = [Entity::DATA_TYPE_LONG, $ownerEid];
+                        $isSelf = ($this->shootingEntity instanceof Player) && ($player === $this->shootingEntity);
+                        $ownerEid = $isSelf ? $player->selfEid() : $this->shootingEntity->getId();
 
-                        if($player->getProtocol()->is(ProtocolInfo::V15)){
+                        if($player->getProtocol()->has(ProtocolInfo::CAP_SELF_EID_REAL)){
+                                //1.0/1.1: the hook carries an owner item at key 5.
+                                $metadata[Entity::DATA_OWNER_EID] = [Entity::DATA_TYPE_LONG, $ownerEid];
+                        }else{
+                                //0.14/0.15/0.16: the hook's source unique id lives in
+                                //the lead-holder slot (key 23, remapped to 38 on 0.16).
                                 $metadata[Entity::DATA_LEAD_HOLDER] = [Entity::DATA_TYPE_LONG, $ownerEid];
+
+                                if($player->getProtocol()->is(ProtocolInfo::V16)){
+                                        //0.16 documents key 5 as the owner eid as well.
+                                        $metadata[Entity::DATA_OWNER_EID] = [Entity::DATA_TYPE_LONG, $ownerEid];
+                                }
                         }
                 }
 

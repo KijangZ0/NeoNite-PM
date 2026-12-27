@@ -2845,11 +2845,10 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                                                 $this->fishingHook = new FishingHook($this->chunk, $nbt, $this);
                                                                 $this->fishingHook->setMotion($this->fishingHook->getMotion()->multiply($f));
                                                                 $this->fishingHook->spawnToAll();
-                                                                //The clients only draw the reel line from the hook to
-                                                                //the rod-holding player once they receive the
-                                                                //FISH_HOOK_POSITION event for the hook's entity id
-                                                                //(linkHookToPlayer broadcasts it to every player in
-                                                                //the level). Without it the hook flies out bare.
+                                                                //The reel line binds through the hook's spawn
+                                                                //metadata (FishingHook::buildSpawnMetadata); the
+                                                                //FISH_HOOK_POSITION event below only wiggles the
+                                                                //bobber, it does not draw the line.
                                                                 $this->linkHookToPlayer($this->fishingHook);
                                                                 $this->level->addSound(new LaunchSound($this), $this->getViewers());
                                                         }
@@ -3322,12 +3321,24 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                 }
 
                                 $this->craftingType = self::CRAFTING_SMALL;
+
+                                //Every crosshair generation sends MOUSEOVER when the aim
+                                //passes over an entity; it is not an attack and must not
+                                //fall through to the damage code. 1.0/1.1 additionally
+                                //wait for the ack before they draw the action button
+                                //("Ride" on a boat, ...), which nobody else shows them.
                                 if($packet->action === InteractPacket::ACTION_MOUSEOVER){
                                         if($this->getProtocol()->has(NetworkProtocolInfo::CAP_MOUSEOVER_ACK)){
                                                 $this->acknowledgeMouseover($packet->target);
                                         }
                                         break;
                                 }
+
+                                //1.0/1.1 clients are unreliable AnimatePacket senders
+                                //(CAP_SERVER_SWING): synthesize the arm swing on every
+                                //click they make - entity attack, boat attack, air-punch
+                                //and entity interaction alike - or nobody (themselves
+                                //included) ever sees them swing.
                                 if(($packet->action === InteractPacket::ACTION_LEFT_CLICK
                                                 or $packet->action === InteractPacket::ACTION_RIGHT_CLICK)
                                         and $this->getProtocol()->has(NetworkProtocolInfo::CAP_SERVER_SWING)){
@@ -3338,7 +3349,9 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
 
                                 $cancelled = false;
 
-                                if($target instanceof Player and $this->server->getConfigBoolean("pvp", true) === false){
+                                if($target instanceof Player and $this->server->getConfigBoolean("pvp", true) === false
+
+                                ){
                                         $cancelled = true;
                                 }
 
@@ -3390,19 +3403,16 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                                 $ev->setCancelled();
                                         }
 
-
                                         //thx to Harry Id/RexFlakes 4 this fix
                                         $fireAspectL = 0;
                                         $fireEnchant = $item->getEnchantment(Enchantment::TYPE_WEAPON_FIRE_ASPECT);
                                         if($fireEnchant !== null){
                                                 $fireAspectL = $fireEnchant->getLevel();
                                         }
-                                        if($fireAspectL > 0 && !$ev->isCancelled()){
-                                                $fireEv = new EntityCombustByEntityEvent($this, $target, $fireAspectL * 4, $ev->getFireProtectL());
-                                                Server::getInstance()->getPluginManager()->callEvent($fireEv);
-                                                if(!$fireEv->isCancelled()){
-                                                        $target->setOnFire($fireEv->getDuration());
-                                                }
+                                        $fireEv = new EntityCombustByEntityEvent($this, $target, $fireAspectL * 4, $ev->getFireProtectL());
+                                        Server::getInstance()->getPluginManager()->callEvent($fireEv);
+                                        if($fireAspectL > 0 && !$fireEv->isCancelled()){
+                                                $target->setOnFire($fireEv->getDuration());
                                         }
                                         if($target->attack($ev->getFinalDamage(), $ev) === true){}
                                         //Thorns

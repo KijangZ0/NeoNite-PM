@@ -9,9 +9,11 @@ PHP Version: 7.0.x
 Base Protocol: 84(0.15.10)
 Client Target: 0.14.0 - 1.1.7
 
-## Implemented Vanilla Feature
+## Feature of this API
 
  - Vanilla 0.14.3 World Gen(almost 1:1 identical still not pushed to the repo cuz still has a LOT of bugs)
+ - Vanilla 0.14.3 redstone behaviour(not implemented)
+ - Vanilla 0.14.3 Mob AI(not implemented)
 
 *NOTE: EXPECT BUG*
 

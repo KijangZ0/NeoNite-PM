@@ -1,11 +1,19 @@
-## NeoNite
+## NeoNite-PM
 
-_Uniting the player, an vibecoded PMMP Api 2.0.0 that support MCPE 0.14.0 up to 1.1.7.
-Its stable enough to play for survival, also the code itself is based on PocketMine-MP, Genisys, and GenisysPro_
+_An multiversion project to bridging 0.14.0-0.16 era with slightly newer 1.0+ era and providing the *Vanilla near* gameplay. This project is based on PocketMine Legacy, Genisys, and GenisysPro_
 
-## Requirement
+## Additional Info
 
- - PHP 7.0.x(just like other multiversion api)
+Base API: Genisys API 2.0.0
+PHP Version: 7.0.x
+Base Protocol: 84(0.15.10)
+Client Target: 0.14.0 - 1.1.7
+
+## Implemented Vanilla Feature
+
+ - Vanilla 0.14.3 World Gen(almost 1:1 identical still not pushed to the repo cuz still has a LOT of bugs)
+
+*NOTE: EXPECT BUG*
 
 ## Known Issue
 
@@ -13,3 +21,9 @@ Its stable enough to play for survival, also the code itself is based on PocketM
  - 1.0.x emerald showing on top of entity issue
 
 _feel free to fork this API ^^!_
+
+## Credit
+
+*PocketMine Legacy*
+*Genisys*
+*GenisysPro*

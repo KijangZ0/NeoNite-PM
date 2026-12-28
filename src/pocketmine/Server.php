@@ -378,7 +378,7 @@ class Server{
          * @return string
          */
         public function getName() : string{
-                return "NeoNite";
+                return "NeoNite-PM";
         }
 
         /**

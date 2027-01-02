@@ -118,6 +118,16 @@ abstract class Living extends Entity implements Damageable{
 				$e = $source->getChild();
 			}
 
+			// Mob::setLastHurtByMob / setLastHurtMob - drives HurtByTargetGoal
+			if($this instanceof Creature){
+				if($e instanceof Creature or $e instanceof Player){
+					$this->setLastHurtByMob($e);
+					$e->setLastHurtMob($this);
+				}
+			}elseif($e instanceof Creature){
+				$e->setLastHurtMob($this);
+			}
+
 			if($e->isOnFire() > 0 and !($e instanceof Player)){
 				$this->setOnFire(2 * $this->server->getDifficulty());
 			}
@@ -138,8 +148,14 @@ abstract class Living extends Entity implements Damageable{
 		$this->attackTime = 10; //0.5 seconds cooldown
 	}
 
-	public function knockBack(Entity $attacker, $damage, $x, $z, $base = 0.4){
-		$f = sqrt($x * $x + $z * $z);
+	/**
+	 * @return int remaining invulnerability ticks after a hit
+	 */
+	public function getAttackTime(){
+		return $this->attackTime;
+	}
+
+	public function knockBack(Entity $attacker, $damage, $x, $z, $base = 0.4){		$f = sqrt($x * $x + $z * $z);
 		if($f <= 0){
 			return;
 		}

@@ -102,6 +102,17 @@ class Hopper extends Spawnable implements InventoryHolder, Container, Nameable{
 			if(!($entity instanceof DroppedItem)){
 				continue;
 			}
+			if($entity->closed or !$entity->isAlive()){
+				/*
+				 * Already picked up this tick by another hopper (or a
+				 * player). Entity::kill() only zeroes health; the corpse
+				 * stays in the chunk's entity list until its next entity
+				 * tick, so without this check a second hopper sharing the
+				 * pickup space vacuums the same stack in twice - that was
+				 * the item dupe with two hoppers side by side.
+				 */
+				continue;
+			}
 			if(!$entity->boundingBox->intersectsWith($area)){
 				continue;
 			}
@@ -117,7 +128,16 @@ class Hopper extends Spawnable implements InventoryHolder, Container, Nameable{
 
 			if($this->inventory->canAddItem($item)){
 				$this->inventory->addItem($item);
+				/*
+				 * Remove the entity synchronously, like vanilla 0.14
+				 * (Hopper::_addItem calls the entity's remove the moment
+				 * its stack is taken). kill() alone would leave a dead
+				 * but still-listed entity in the chunk for the rest of
+				 * this tick, and close() also despawns it for viewers
+				 * immediately instead of a tick later.
+				 */
 				$entity->kill();
+				$entity->close();
 			}
 		}
 
@@ -130,14 +150,17 @@ class Hopper extends Spawnable implements InventoryHolder, Container, Nameable{
 		$source = $this->getLevel()->getTile($this->getBlock()->getSide(Vector3::SIDE_UP));
 		if($source instanceof Tile and $source instanceof InventoryHolder){
 			$inventory = $source->getInventory();
-			$item = clone $inventory->getItem($inventory->firstOccupied());
-			$item->setCount(1);
-			if($this->inventory->canAddItem($item)){
-				$this->inventory->addItem($item);
-				$inventory->removeItem($item);
-				$this->resetCooldownTicks();
-				if($source instanceof Hopper){
-					$source->resetCooldownTicks();
+			$first = $inventory->firstOccupied();
+			if($first !== -1){ //vanilla checks _isEmptyContainer first; air items pass canAddItem() and would churn the cooldown
+				$item = clone $inventory->getItem($first);
+				$item->setCount(1);
+				if($this->inventory->canAddItem($item)){
+					$this->inventory->addItem($item);
+					$inventory->removeItem($item);
+					$this->resetCooldownTicks();
+					if($source instanceof Hopper){
+						$source->resetCooldownTicks();
+					}
 				}
 			}
 		}

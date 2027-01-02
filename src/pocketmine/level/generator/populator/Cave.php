@@ -235,7 +235,7 @@ class CaveNode{
 						$blockId = $this->level->getBlockIdAt($xx, $y, $zz);
 						if($blockId == Block::STONE or $blockId == Block::DIRT or $blockId == Block::GRASS){
 							if($y < 10){
-								$this->level->setBlockIdAt($xx, $y, $zz, Block::STILL_LAVA);
+								$this->level->setBlockIdAt($xx, $y, $zz, Block::LAVA);
 							}else{
 								if($blockId == Block::GRASS and $this->level->getBlockIdAt($xx, $y - 1, $zz) == Block::DIRT){
 									$this->level->setBlockIdAt($xx, $y - 1, $zz, Block::GRASS);

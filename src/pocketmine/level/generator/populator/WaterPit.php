@@ -48,7 +48,7 @@ class WaterPit extends Populator{
 			$y = $this->getHighestWorkableBlock($x, $z);
 
 			if($y !== -1 and $this->canWaterPitStay($x, $y, $z)){
-				$this->level->setBlockIdAt($x, $y, $z, Block::STILL_WATER);
+				$this->level->setBlockIdAt($x, $y, $z, Block::WATER);
 				$this->level->setBlockDataAt($x, $y, $z , 8);
 			}
 		}

@@ -47,6 +47,7 @@ use pocketmine\entity\Human;
 use pocketmine\entity\Husk;
 use pocketmine\entity\IronGolem;
 use pocketmine\entity\Item as DroppedItem;
+use pocketmine\entity\LargeFireball;
 use pocketmine\entity\LavaSlime;
 use pocketmine\entity\Lightning;
 use pocketmine\entity\Minecart;
@@ -64,6 +65,7 @@ use pocketmine\entity\Sheep;
 use pocketmine\entity\Silverfish;
 use pocketmine\entity\Skeleton;
 use pocketmine\entity\Slime;
+use pocketmine\entity\SmallFireball;
 use pocketmine\entity\Snowball;
 use pocketmine\entity\SnowGolem;
 use pocketmine\entity\Spider;
@@ -106,6 +108,7 @@ use pocketmine\level\generator\hell\Nether;
 use pocketmine\level\generator\normal\Normal;
 use pocketmine\level\generator\normal\Normal2;
 use pocketmine\level\Level;
+use pocketmine\level\map\MapManager;
 use pocketmine\metadata\EntityMetadataStore;
 use pocketmine\metadata\LevelMetadataStore;
 use pocketmine\metadata\PlayerMetadataStore;
@@ -248,6 +251,9 @@ class Server{
         /** @var CraftingManager */
         private $craftingManager;
 
+        /** @var MapManager */
+        private $mapManager;
+
         /** @var ConsoleCommandSender */
         private $consoleSender;
 
@@ -341,6 +347,18 @@ class Server{
         public $weatherRandomDurationMax = 12000;
         public $lightningTime = 200;
         public $lightningFire = false;
+        /**
+         * MCPE 0.14.3 goal-based mob AI (src/pocketmine/entity/goals)
+         * - genisys.yml mobs.ai
+         * @var bool
+         */
+        public $mobsAIEnabled = true;
+        /**
+         * MCPE 0.14.3 natural mob spawning (entity/MobFactory)
+         * - genisys.yml mobs.natural-spawning
+         * @var bool
+         */
+        public $mobsSpawningEnabled = true;
         public $version;
         public $allowSnowGolem;
         public $allowIronGolem;
@@ -746,6 +764,19 @@ class Server{
          */
         public function getCraftingManager(){
                 return $this->craftingManager;
+        }
+
+        /**
+         * Server-wide map registry (filled map data, ids and files).
+         *
+         * @return MapManager
+         */
+        public function getMapManager(){
+                if($this->mapManager === null){
+                        $this->mapManager = new MapManager();
+                }
+
+                return $this->mapManager;
         }
 
         /**
@@ -1589,6 +1620,8 @@ class Server{
                 $this->lightningFire = $this->getAdvancedProperty("level.lightning-fire", false);
                 $this->allowSnowGolem = $this->getAdvancedProperty("server.allow-snow-golem", false);
                 $this->allowIronGolem = $this->getAdvancedProperty("server.allow-iron-golem", false);
+                $this->mobsAIEnabled = (bool) $this->getAdvancedProperty("mobs.ai", true);
+                $this->mobsSpawningEnabled = (bool) $this->getAdvancedProperty("mobs.natural-spawning", true);
                 $this->autoClearInv = $this->getAdvancedProperty("player.auto-clear-inventory", true);
                 $this->dserverConfig = [
                         "enable" => $this->getAdvancedProperty("dserver.enable", false),
@@ -1906,12 +1939,20 @@ class Server{
 
 
                         Generator::addGenerator(Flat::class, "flat");
-                        Generator::addGenerator(Normal::class, "normal");
-                        Generator::addGenerator(Normal::class, "default");
+                        /*
+                         * Normal2 is the faithful port of the MCPE 0.14.3 overworld
+                         * generator (0.14.3 biome layer chain + registry + surface +
+                         * decoration), so it is the default for "normal"/"default"
+                         * worlds. The old Perlin-based generator stays available as
+                         * "normal_old".
+                         */
+                        Generator::addGenerator(Normal2::class, "normal");
+                        Generator::addGenerator(Normal2::class, "default");
                         Generator::addGenerator(Nether::class, "hell");
                         Generator::addGenerator(Nether::class, "nether");
                         Generator::addGenerator(Void::class, "void");
                         Generator::addGenerator(Normal2::class, "normal2");
+                        Generator::addGenerator(Normal::class, "normal_old");
 
                         foreach((array) $this->getProperty("worlds", []) as $name => $worldSetting){
                                 if($this->loadLevel($name) === false){
@@ -2297,6 +2338,9 @@ class Server{
                                 $player->close($player->getLeaveMessage(), $this->getProperty("settings.shutdown-message", "Server closed"));
                         }
 
+                        $this->getLogger()->debug("Saving maps");
+                        $this->getMapManager()->save();
+
                         $this->getLogger()->debug("Unloading all levels");
                         foreach($this->getLevels() as $level){
                                 $this->unloadLevel($level, true);
@@ -2657,6 +2701,8 @@ class Server{
                                 }
                         }
 
+                        $this->getMapManager()->save();
+
                         foreach($this->getLevels() as $level){
                                 $level->save(false);
                         }
@@ -2813,6 +2859,10 @@ class Server{
 
                 $this->checkTickUpdates($this->tickCounter, $tickTime);
 
+                if($this->tickCounter % 5 === 0){
+                        $this->getMapManager()->tick($this->tickCounter);
+                }
+
                 foreach($this->players as $player){
                         $player->checkNetwork();
                 }
@@ -2904,6 +2954,7 @@ class Server{
                 Entity::registerEntity(Ghast::class);
                 Entity::registerEntity(Husk::class);
                 Entity::registerEntity(IronGolem::class);
+                Entity::registerEntity(LargeFireball::class); //ghast fireball, wire id 85
                 Entity::registerEntity(LavaSlime::class); //Magma Cube
                 Entity::registerEntity(Lightning::class);
                 Entity::registerEntity(Minecart::class);
@@ -2920,6 +2971,7 @@ class Server{
                 Entity::registerEntity(Sheep::class);
                 Entity::registerEntity(Silverfish::class);
                 Entity::registerEntity(Skeleton::class);
+                Entity::registerEntity(SmallFireball::class); //blaze fireball, wire id 94
                 Entity::registerEntity(Slime::class);
                 Entity::registerEntity(Snowball::class);
                 Entity::registerEntity(SnowGolem::class);

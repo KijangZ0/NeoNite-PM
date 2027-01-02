@@ -188,6 +188,13 @@ class BaseTransaction implements Transaction{
 	 */
 
 	public function execute(Player $source): bool{
+		/* Never let an out-of-range slot consume the floating inventory:
+		 * setItem() would silently fail while the floating copy was already
+		 * removed (anvil screen slots addressed through the 3-slot anvil
+		 * inventory are the usual way this happens). */
+		if($this->slot < 0 or $this->slot >= $this->getInventory()->getSize()){
+			return false;
+		}
 		if($this->getInventory()->processSlotChange($this)){ //This means that the transaction should be handled the normal way
 			if(!$source->getServer()->allowInventoryCheats and !$source->isCreative()){
 				$change = $this->getChange();

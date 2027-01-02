@@ -2,7 +2,16 @@
 
 #Version 파일의 버전
 config:
- version: 21
+ version: 22
+
+mobs:
+ #MCPE 0.14.3 몹 AI를 사용할지 설정하세요 (골 시스템은
+ #src/pocketmine/entity/goals 폴더에 있습니다)
+ ai: true
+ #MCPE 0.14.3 자연 몹 스폰을 사용할지 설정하세요 (MobFactory:
+ #밤에 플레이어 주변 몬스터 스폰 + 새 청크에 동물 무리 스폰)
+ #몬스터 스폰은 난이도가 0보다 커야 합니다
+ natural-spawning: true
 
 level:
  #날씨 시스템을 켜는 경우 설정하세요

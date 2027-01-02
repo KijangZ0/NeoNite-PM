@@ -31,13 +31,82 @@ use pocketmine\network\protocol\AddEntityPacket;
 use pocketmine\network\protocol\EntityEventPacket;
 use pocketmine\Player;
 use pocketmine\Server;
+use pocketmine\entity\goals\AvoidMobTypeGoal;
+use pocketmine\entity\goals\BegGoal;
+use pocketmine\entity\goals\BreedGoal;
+use pocketmine\entity\goals\BreakDoorGoal;
+use pocketmine\entity\goals\DefendVillageTargetGoal;
+use pocketmine\entity\goals\EatBlockGoal;
+use pocketmine\entity\goals\EndermanLeaveBlockGoal;
+use pocketmine\entity\goals\EndermanLookForPlayerGoal;
+use pocketmine\entity\goals\EndermanTakeBlockGoal;
+use pocketmine\entity\goals\FleeSunGoal;
+use pocketmine\entity\goals\FloatGoal;
+use pocketmine\entity\goals\FollowOwnerGoal;
+use pocketmine\entity\goals\FollowParentGoal;
+use pocketmine\entity\goals\HarvestFarmBlockGoal;
+use pocketmine\entity\goals\HurtByTargetGoal;
+use pocketmine\entity\goals\InteractGoal;
+use pocketmine\entity\goals\LeapAtTargetGoal;
+use pocketmine\entity\goals\LookAtPlayerGoal;
+use pocketmine\entity\goals\MakeLoveGoal;
+use pocketmine\entity\goals\MeleeAttackGoal;
+use pocketmine\entity\goals\MountPathingGoal;
+use pocketmine\entity\goals\MoveIndoorsGoal;
+use pocketmine\entity\goals\MoveTowardsRestrictionGoal;
+use pocketmine\entity\goals\MoveTowardsTargetGoal;
+use pocketmine\entity\goals\MoveThroughVillageGoal;
+use pocketmine\entity\goals\NearestAttackableTargetGoal;
+use pocketmine\entity\goals\OcelotAttackGoal;
+use pocketmine\entity\goals\OcelotSitOnBlockGoal;
+use pocketmine\entity\goals\OfferFlowerGoal;
+use pocketmine\entity\goals\OpenDoorGoal;
+use pocketmine\entity\goals\OwnerHurtByTargetGoal;
+use pocketmine\entity\goals\OwnerHurtTargetGoal;
+use pocketmine\entity\goals\PanicGoal;
+use pocketmine\entity\goals\PigZombieAngerTargetGoal;
+use pocketmine\entity\goals\PigZombieHurtByOtherGoal;
+use pocketmine\entity\goals\PlayGoal;
+use pocketmine\entity\goals\RabbitPanicGoal;
+use pocketmine\entity\goals\RaidGardenGoal;
+use pocketmine\entity\goals\RandomLookAroundGoal;
+use pocketmine\entity\goals\RandomStrollGoal;
+use pocketmine\entity\goals\RangedAttackGoal;
+use pocketmine\entity\goals\RestrictOpenDoorGoal;
+use pocketmine\entity\goals\RestrictSunGoal;
+use pocketmine\entity\goals\SilverfishMergeWithStoneGoal;
+use pocketmine\entity\goals\SilverfishWakeUpFriendsGoal;
+use pocketmine\entity\goals\SitGoal;
+use pocketmine\entity\goals\SlimeAttackGoal;
+use pocketmine\entity\goals\SlimeFloatGoal;
+use pocketmine\entity\goals\SlimeKeepOnJumpingGoal;
+use pocketmine\entity\goals\SlimeRandomDirectionGoal;
+use pocketmine\entity\goals\SpiderAttackGoal;
+use pocketmine\entity\goals\SpiderTargetGoal;
+use pocketmine\entity\goals\SquidDiveGoal;
+use pocketmine\entity\goals\SquidFleeGoal;
+use pocketmine\entity\goals\SquidIdleGoal;
+use pocketmine\entity\goals\SquidMoveAwayFromGroundGoal;
+use pocketmine\entity\goals\SquidOutOfWaterGoal;
+use pocketmine\entity\goals\SwellGoal;
+use pocketmine\entity\goals\TemptGoal;
 
 class Squid extends WaterAnimal implements Ageable{
+	protected function registerGoals(\pocketmine\entity\goals\GoalSelector $goals, \pocketmine\entity\goals\GoalSelector $targets){
+		// Squid ctor (Ghidra) - five anonymous (base Goal) swim goals,
+		// mapped here to their named implementations
+		$goals->addGoal(0, new SquidIdleGoal($this));
+		$goals->addGoal(1, new SquidDiveGoal($this));
+		$goals->addGoal(2, new SquidFleeGoal($this));
+		$goals->addGoal(3, new SquidMoveAwayFromGroundGoal($this));
+		$goals->addGoal(4, new SquidOutOfWaterGoal($this));
+	}
+
 	const NETWORK_ID = 17;
 
-	public $width = 0.95;
+	public $width = 0.8;
 	public $length = 0.95;
-	public $height = 0.95;
+	public $height = 0.8;
 
 	public $dropExp = [1, 3];
 
@@ -97,7 +166,12 @@ class Squid extends WaterAnimal implements Ageable{
 
 		$hasUpdate = parent::onUpdate($currentTick);
 
-		if($this->isAlive()){
+		/*
+		 * Legacy swim wander - only runs when the MCPE 0.14.3 goal AI
+		 * is disabled (genisys.yml mobs.ai). With the AI on, the five
+		 * Squid*Goal classes in entity/goals drive the swim motion.
+		 */
+		if($this->isAlive() and !$this->isMobAiEnabled()){
 
 			if($this->y > 62 and $this->swimDirection !== null){
 				$this->swimDirection->y = -0.5;

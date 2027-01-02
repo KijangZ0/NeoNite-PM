@@ -2,7 +2,16 @@
 
 #Phiên bản file cài đặt
 config:
- version: 21
+ version: 22
+
+mobs:
+ #Bật/tắt AI mob của MCPE 0.14.3 (hệ thống goal nằm trong
+ #thư mục src/pocketmine/entity/goals)
+ ai: true
+ #Bật/tắt spawn mob tự nhiên của MCPE 0.14.3 (MobFactory:
+ #spawn quái quanh người chơi vào ban đêm + đàn động vật trên
+ #chunk mới). Spawn quái vẫn cần độ khó > 0
+ natural-spawning: true
 
 level:
  #Chỉnh nếu muốn bật/tắt thời tiết (true/false)

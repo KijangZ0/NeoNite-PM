@@ -56,6 +56,15 @@ class Human extends Creature implements ProjectileSource, InventoryHolder{
 	const DATA_PLAYER_FLAGS = 16;
 	const DATA_PLAYER_BED_POSITION = 17;
 
+	/*
+	 * Humanoids use the fixed 1.62 eye height in the vanilla engine
+	 * (not height * 0.85), so the 0.14-0.16 eye-level wire position of
+	 * MoveEntity/AddEntity matches what the client expects.
+	 */
+	public function getVanillaEyeHeight(){
+		return 1.62;
+	}
+
 	/** @var PlayerInventory */
 	protected $inventory;
 
@@ -531,7 +540,20 @@ class Human extends Creature implements ProjectileSource, InventoryHolder{
 		}
 		$hasUpdate = parent::entityBaseTick($tickDiff, $EnchantL);
 
-		if($this->server->foodEnabled){
+		/*
+		 * The attribute map is nulled during close(); a player that
+		 * quits mid-tick (or is otherwise half-closed) may still run
+		 * base ticks - getFood() would then call getAttribute() on a
+		 * null map and abort the whole level tick.
+		 *
+		 * Dead players must not tick food at all: the parent call above
+		 * returns early for corpses, but this block used to keep running
+		 * anyway - a regen tick (food >= 18, timer mature) then healed
+		 * the 0-health corpse back to 1 HP, "reviving" it AFTER the
+		 * death message had already been broadcast.  That was the
+		 * lethal-fall-survived bug.
+		 */
+		if($this->server->foodEnabled and $this->attributeMap !== null and $this->isAlive()){
 			$food = $this->getFood();
 			$health = $this->getHealth();
 			if($food >= 18){

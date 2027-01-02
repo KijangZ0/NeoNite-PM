@@ -2,7 +2,17 @@
 
 #Version of this file
 config:
- version: 21
+ version: 22
+
+mobs:
+ #Choose if the MCPE 0.14.3 goal-based mob AI runs (the goal
+ #system ported from libminecraftpe.so lives in
+ #src/pocketmine/entity/goals)
+ ai: true
+ #Choose if the MCPE 0.14.3 natural mob spawning runs (MobFactory:
+ #night-time monster rings around players + animal herds on newly
+ #generated chunks). Monster spawning still requires difficulty > 0.
+ natural-spawning: true
 
 level:
  #Set if turn on the weather system

@@ -64,10 +64,12 @@ use pocketmine\network\protocol\MobEffectPacket;
 use pocketmine\network\protocol\RemoveEntityPacket;
 use pocketmine\network\protocol\SetEntityDataPacket;
 use pocketmine\network\protocol\SetEntityLinkPacket;
+use pocketmine\network\Protocol;
 use pocketmine\network\ProtocolInfo;
 use pocketmine\Player;
 use pocketmine\plugin\Plugin;
 use pocketmine\Server;
+use pocketmine\utils\Binary;
 use pocketmine\utils\ChunkException;
 
 abstract class Entity extends Location implements Metadatable{
@@ -128,6 +130,24 @@ abstract class Entity extends Location implements Metadatable{
         const DATA_FLAG_ACTION = 4;
         const DATA_FLAG_INVISIBLE = 5;
 
+        /*
+         * Higher DATA_FLAGS bits. The bit numbers are identical on the
+         * 0.14/0.15 input vocabulary and the 0.16/1.0 wire (Genisys-era
+         * constants); 1.1 shifts bits 19-32 up by three, which
+         * Binary::writeMetadata16 applies. writeMetadata16 only folds
+         * bits 0-32 through, so anything above SHEARED must not be set.
+         * (The baby state is NOT one of these: it travels as the
+         * Ageable DATA_AGEABLE_FLAGS key, which writeMetadata16 folds
+         * into DATA_FLAG_BABY - see Ageable.)
+         */
+        const DATA_FLAG_INLOVE = 7;
+        const DATA_FLAG_TEMPTED = 6;
+        const DATA_FLAG_SITTING = 20;
+        const DATA_FLAG_ANGRY = 21;
+        const DATA_FLAG_TAMED = 24;
+        const DATA_FLAG_LEASHED = 25;
+        const DATA_FLAG_SHEARED = 26;
+
         const SOUTH = 0;
         const WEST = 1;
         const NORTH = 2;
@@ -150,7 +170,7 @@ abstract class Entity extends Location implements Metadatable{
 
         protected $dataFlags = 0;
         protected $dataProperties = [
-                self::DATA_FLAGS => [self::DATA_TYPE_BYTE, 0],
+                self::DATA_FLAGS => [self::DATA_TYPE_LONG, 0],
                 self::DATA_AIR => [self::DATA_TYPE_SHORT, 300],
                 self::DATA_NAMETAG => [self::DATA_TYPE_STRING, ""],
                 self::DATA_SHOW_NAMETAG => [self::DATA_TYPE_BYTE, 1],
@@ -209,6 +229,24 @@ abstract class Entity extends Location implements Metadatable{
 
         protected $ySize = 0;
         protected $stepHeight = 0;
+        /**
+         * Minimum squared position change that sends a MoveEntity
+         * packet (0.2 blocks squared historically). Creatures tighten
+         * this to per-tick sync - see updateMovement().
+         *
+         * @var float
+         */
+        protected $movementPacketThreshold = 0.04;
+        /**
+         * Whether updateMovement broadcasts SetEntityMotion. The
+         * 0.14-0.16 clients locally simulate any entity that received
+         * a motion vector, which fights the server's per-tick absolute
+         * positions (the walking y jitter). Creatures turn this off and
+         * sync by position only; projectiles and players keep it.
+         *
+         * @var bool
+         */
+        protected $broadcastMotion = true;
         public $keepMovement = false;
 
         public $fallDistance = 0;
@@ -391,8 +429,14 @@ abstract class Entity extends Location implements Metadatable{
         public function setSprinting($value = true){
                 if($value !== $this->isSprinting()){
                         $this->setDataFlag(self::DATA_FLAGS, self::DATA_FLAG_SPRINTING, (bool) $value);
-                        $attr = $this->attributeMap->getAttribute(Attribute::MOVEMENT_SPEED);
-                        $attr->setValue($value ? ($attr->getValue() * 1.3) : ($attr->getValue() / 1.3));
+                        // attributeMap is nulled during close() - a setSprinting
+                        // call on a half-closed entity must not abort the tick
+                        if($this->attributeMap !== null){
+                                $attr = $this->attributeMap->getAttribute(Attribute::MOVEMENT_SPEED);
+                                if($attr !== null){
+                                        $attr->setValue($value ? ($attr->getValue() * 1.3) : ($attr->getValue() / 1.3));
+                                }
+                        }
                 }
         }
 
@@ -668,8 +712,22 @@ abstract class Entity extends Location implements Metadatable{
                         return 'bat';
                 }elseif($this instanceof Creeper){
                         return 'creeper';
+                }elseif($this instanceof Enderman){
+                        return 'enderman';
                 }elseif($this instanceof Boat){
                         return 'boat';
+                }elseif($this instanceof PrimedTNT){
+                        return 'tnt';
+                }elseif($this instanceof Sheep){
+                        return 'sheep';
+                }elseif($this instanceof Wolf){
+                        return 'wolf';
+                }elseif($this instanceof Ocelot){
+                        return 'ocelot';
+                }elseif($this instanceof CaveSpider){
+                        return 'cavespider';
+                }elseif($this instanceof Blaze){
+                        return 'blaze';
                 }
 
                 return null;
@@ -702,11 +760,59 @@ abstract class Entity extends Location implements Metadatable{
                 }
                 $pk->metadataContext = $this->getMetadataContext();
 
+                /*
+                 * An update whose every key is protocol-dropped (the
+                 * creeper's 1.0-only fuse/scale keys 21/22/39 on
+                 * 0.14/0.15) would serialize an EMPTY metadata
+                 * dictionary. Vanilla never sent an empty one and the
+                 * 0.14/0.15 clients crash on it - so the packet is
+                 * restricted to the wire protocols where at least one
+                 * entry survives, and skipped entirely when none does.
+                 */
+                $pk->protocols = $this->filterMetadataProtocols($pk->metadata, $pk->fullMetadata, $pk->metadataContext);
+                if($pk->protocols === []){
+                        return;
+                }
+
                 if(!is_array($player)){
                         $player->dataPacket($pk);
                 }else{
                         Server::broadcastPacket($player, $pk);
                 }
+        }
+
+        /**
+         * The wire protocols on which this metadata update still carries
+         * at least one entry after the per-protocol key drops and folds.
+         * Returns null when every protocol survives (no restriction
+         * needed) or the surviving protocol numbers.
+         *
+         * @param array      $metadata partial update
+         * @param array|null $fullMetadata full snapshot (0.16+ partial merge)
+         * @param string|null $context
+         *
+         * @return int[]|null
+         */
+        private function filterMetadataProtocols(array $metadata, $fullMetadata, $context){
+                if(count($metadata) === 0){
+                        return [];
+                }
+
+                $ok = [];
+                foreach(ProtocolInfo::WIRE_PROTOCOLS as $number){
+                        $protocol = Protocol::resolve($number);
+                        $entries = $metadata;
+                        if($fullMetadata !== null and $protocol->has(ProtocolInfo::CAP_VARINT_WIRE)){
+                                // partial updates merge with the snapshot on 0.16+
+                                $entries = $entries + $fullMetadata;
+                        }
+                        $wire = Binary::writeMetadata($entries, $protocol, $context);
+                        if($wire !== "" and $wire !== "\x7f" and $wire !== "\x00"){
+                                $ok[] = $number;
+                        }
+                }
+
+                return count($ok) === count(ProtocolInfo::WIRE_PROTOCOLS) ? null : $ok;
         }
 
         /**
@@ -763,6 +869,18 @@ abstract class Entity extends Location implements Metadatable{
          *
          */
         public function heal($amount, EntityRegainHealthEvent $source){
+                /*
+                 * Never heal a dead entity (health 0).  Natural regen, plugin
+                 * heals and saturation used to revive corpses mid-death - the
+                 * "fall killed me, message broadcast, but I stand there with
+                 * 1 HP" bug.  Respawns restore health through setHealth()
+                 * directly, so nothing legitimate goes through this path
+                 * while dead.
+                 */
+                if(!$this->isAlive()){
+                        return;
+                }
+
                 $this->server->getPluginManager()->callEvent($source);
                 if($source->isCancelled()){
                         return;
@@ -1013,9 +1131,33 @@ abstract class Entity extends Location implements Metadatable{
                 $diffPosition = ($this->x - $this->lastX) ** 2 + ($this->y - $this->lastY) ** 2 + ($this->z - $this->lastZ) ** 2;
                 $diffRotation = ($this->yaw - $this->lastYaw) ** 2 + ($this->pitch - $this->lastPitch) ** 2;
 
-                $diffMotion = ($this->motionX - $this->lastMotionX) ** 2 + ($this->motionY - $this->lastMotionY) ** 2 + ($this->motionZ - $this->lastMotionZ) ** 2;
+                /*
+                 * Motion broadcast: the 0.14-0.16 clients run their OWN
+                 * physics on any entity that has received a motion
+                 * vector - and their simulation (own friction, own
+                 * gravity) drifts from the server's per-tick absolute
+                 * positions, so every MoveEntity packet fights the
+                 * local simulation: rubber-banding, worst in y (the
+                 * client's gravity dips the mob between corrections).
+                 * That was the walking y jitter. Creatures therefore
+                 * never broadcast motion (see Creature::broadcastMotion)
+                 * - like the vanilla/PureEntities servers, mobs sync by
+                 * position only, and the client's 3-tick lerp smooths
+                 * them. Projectiles and players keep theirs.
+                 */
+                $sendMotionY = $this->onGround ? 0.0 : $this->motionY;
+                $diffMotion = ($this->motionX - $this->lastMotionX) ** 2 + ($sendMotionY - $this->lastMotionY) ** 2 + ($this->motionZ - $this->lastMotionZ) ** 2;
 
-                if($diffPosition > 0.04 or $diffRotation > 2.25 and ($diffMotion > 0.0001 and $this->getMotion()->lengthSquared() <= 0.00001)){ //0.2 ** 2, 1.5 ** 2
+                /*
+                 * $movementPacketThreshold decides when a MoveEntity
+                 * packet goes out. AI mobs walk only ~0.06 blocks per
+                 * tick, well under the historical 0.2-block gate, so
+                 * their packets arrive only every third tick - the
+                 * 0.14-0.16 clients run their own entity gravity in
+                 * between and visibly dip before each packet. Creatures
+                 * lower the threshold to sync every tick.
+                 */
+                if($diffPosition > $this->movementPacketThreshold or $diffRotation > 2.25 and ($diffMotion > 0.0001 and $this->getMotion()->lengthSquared() <= 0.00001)){ //0.2 ** 2, 1.5 ** 2
                         $this->lastX = $this->x;
                         $this->lastY = $this->y;
                         $this->lastZ = $this->z;
@@ -1023,20 +1165,30 @@ abstract class Entity extends Location implements Metadatable{
                         $this->lastYaw = $this->yaw;
                         $this->lastPitch = $this->pitch;
 
-                        $this->addMovement($this->x, $this->y + $this->getEyeHeight(), $this->z, $this->yaw, $this->pitch, $this->yaw);
+                        /*
+                         * The eye height travels as a separate offset: whether
+                         * the wire y is feet or feet+eye depends on the
+                         * receiving client's protocol (CAP_MOVE_FEET), decided
+                         * when the packet is encoded per viewer. The value is
+                         * the VANILLA eye height (see getVanillaEyeHeight) -
+                         * the old height/2+0.1 offset made the 0.14-0.16
+                         * clients' own entity physics fight every packet
+                         * (the y jitter while mobs walk).
+                         */
+                        $this->addMovement($this->x, $this->y, $this->z, $this->yaw, $this->pitch, $this->yaw, $this->getVanillaEyeHeight());
                 }
 
-                if($diffMotion > 0.0025 or ($diffMotion > 0.0001 and $this->getMotion()->lengthSquared() <= 0.0001)){ //0.05 ** 2
+                if($this->broadcastMotion and ($diffMotion > 0.0025 or ($diffMotion > 0.0001 and $this->getMotion()->lengthSquared() <= 0.0001))){ //0.05 ** 2
                         $this->lastMotionX = $this->motionX;
-                        $this->lastMotionY = $this->motionY;
+                        $this->lastMotionY = $sendMotionY;
                         $this->lastMotionZ = $this->motionZ;
 
-                        $this->level->addEntityMotion($this->chunk->getX(), $this->chunk->getZ(), $this->id, $this->motionX, $this->motionY, $this->motionZ);
+                        $this->level->addEntityMotion($this->chunk->getX(), $this->chunk->getZ(), $this->id, $this->motionX, $sendMotionY, $this->motionZ);
                 }
         }
 
-        public function addMovement($x, $y, $z, $yaw, $pitch, $headYaw = null){
-                $this->level->addEntityMovement($this->chunk->getX(), $this->chunk->getZ(), $this->id, $x, $y, $z, $yaw, $pitch, $headYaw === null ? $yaw : $headYaw);
+        public function addMovement($x, $y, $z, $yaw, $pitch, $headYaw = null, $eyeHeight = 0.0){
+                $this->level->addEntityMovement($this->chunk->getX(), $this->chunk->getZ(), $this->id, $x, $y, $z, $yaw, $pitch, $headYaw === null ? $yaw : $headYaw, $eyeHeight);
         }
 
         /**
@@ -1184,12 +1336,50 @@ abstract class Entity extends Location implements Metadatable{
                 return $this->eyeHeight;
         }
 
+        /*
+         * The eye height the vanilla client ENGINE uses for this entity
+         * (Entity::getEyeHeight in libminecraftpe: height * 0.85, with
+         * per-mob overrides - the player-rig "humanoid" mobs and Witch
+         * all return the fixed 1.62). The 0.14-0.16 wire position of
+         * MoveEntity/AddEntity is the EYE position (AddEntityPacket(
+         * Entity&) and MoveEntity lerp against Entity::getEyePos()).
+         * Sending any other offset leaves the client's copy of the mob
+         * floating above the block surface - and because the 0.14/0.15
+         * clients run their own gravity on remote entities, every
+         * per-tick MoveEntity then pops it back up mid-fall: constant
+         * y jitter while walking, plus a client-side fall distance that
+         * grows without bound and lands as the fall-damage red flash
+         * every time the mob pauses. $height here is the SERVER's
+         * (modern) height, so player-rig mobs must override this to
+         * their fixed vanilla 1.62 - see Zombie/Skeleton/Villager/
+         * PigZombie/Witch/Human. (Genisys historically sent
+         * height/2+0.1, about half a block off for most mobs.)
+         */
+        public function getVanillaEyeHeight(){
+                return $this->height * 0.85;
+        }
+
         public function moveFlying(){ //TODO
 
         }
 
         public function onCollideWithPlayer(Human $entityPlayer){
 
+        }
+
+        /**
+         * A player right-clicked (InteractPacket ACTION_RIGHT_CLICK) this
+         * entity with the held $item. Return true when the interaction was
+         * handled and the usual follow-up (arm swing echo, item-use
+         * handling) should stop here; false lets the caller continue.
+         *
+         * @param Player $player
+         * @param \pocketmine\item\Item $item
+         *
+         * @return bool
+         */
+        public function onRightClick(Player $player, \pocketmine\item\Item $item){
+                return false;
         }
 
         protected function switchLevel(Level $targetLevel){
@@ -1875,6 +2065,16 @@ abstract class Entity extends Location implements Metadatable{
                 if($this->getDataFlag($propertyId, $id) !== $value){
                         $flags = (int) $this->getDataProperty($propertyId);
                         $flags ^= 1 << $id;
+                        /*
+                         * The DATA_FLAGS record must never degrade to the
+                         * byte type: state bits live above bit 7 (SITTING
+                         * 20, TAMED 24, SHEARED 26, ...) and a later
+                         * low-bit flag write with the default byte type
+                         * would truncate them off the wire.
+                         */
+                        if($propertyId === self::DATA_FLAGS){
+                                $type = self::DATA_TYPE_LONG;
+                        }
                         $this->setDataProperty($propertyId, $type, $flags);
                 }
         }

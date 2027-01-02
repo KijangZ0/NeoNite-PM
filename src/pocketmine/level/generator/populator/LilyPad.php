@@ -56,7 +56,8 @@ class LilyPad extends Populator{
 
 	private function canLilyPadStay($x, $y, $z){
 		$b = $this->level->getBlockIdAt($x, $y, $z);
-		return ($b === Block::AIR or $b === Block::SNOW_LAYER) and $this->level->getBlockIdAt($x, $y - 1, $z) === Block::STILL_WATER;
+		$under = $this->level->getBlockIdAt($x, $y - 1, $z);
+		return ($b === Block::AIR or $b === Block::SNOW_LAYER) and ($under === Block::WATER or $under === Block::STILL_WATER);
 	}
 
 	private function getHighestWorkableBlock($x, $z){

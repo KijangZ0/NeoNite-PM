@@ -57,6 +57,14 @@ class MoveEntityPacket extends DataPacket{
         public $headYaw;
         public $pitch;
 
+        /**
+         * Eye-height anchor for the pre-1.0 wire convention
+         * "y = feet + eyeHeight" (see CAP_MOVE_FEET).
+         *
+         * @var float
+         */
+        public $eyeOffset = 0.0;
+
         /** @var int 1.1 only: trailing byte after the rotation */
         public $unknownByte = 0;
 
@@ -123,6 +131,16 @@ class MoveEntityPacket extends DataPacket{
                 $this->reset();
                 $s = $this->serializer();
 
+                /*
+                 * Wire y: the 0.14-0.16 convention was feet + eyeHeight
+                 * (the "0.10 eye offset"); the 1.0/1.1 client (CAP_MOVE_FEET)
+                 * expects the plain feet position - with the offset it
+                 * renders every mob one block above the ground.
+                 */
+                // NOTE: `=` binds tighter than `and` - the whole check must be parenthesized
+                $feetWire = ($this->getProtocol() !== null and $this->getProtocol()->has(ProtocolInfo::CAP_MOVE_FEET));
+                $y = $feetWire ? $this->y : $this->y + $this->eyeOffset;
+
                 if($s->needsCount()){
                         $records = $this->entities;
                         if($records === null){
@@ -133,7 +151,7 @@ class MoveEntityPacket extends DataPacket{
                         foreach($records as $d){
                                 $this->putLong($d[0]);
                                 $this->putFloat($d[1]);
-                                $this->putFloat($d[2]);
+                                $this->putFloat($feetWire ? $d[2] : $d[2] + $this->eyeOffset);
                                 $this->putFloat($d[3]);
                                 $this->putFloat($d[4]);
                                 $this->putFloat($d[5]);
@@ -146,7 +164,7 @@ class MoveEntityPacket extends DataPacket{
                 if($s->needsVarint()){
                         $this->putEntityId($this->eid);
                         $this->putLFloat($this->x);
-                        $this->putLFloat($this->y);
+                        $this->putLFloat($y);
                         $this->putLFloat($this->z);
                         $s->putMoveRotation($this->yaw, $this->headYaw, $this->pitch);
                         if($this->getProtocol()->has(ProtocolInfo::CAP_MOVE_TRAILING)){
@@ -158,7 +176,7 @@ class MoveEntityPacket extends DataPacket{
 
                 $this->putLong($this->eid);
                 $this->putFloat($this->x);
-                $this->putFloat($this->y);
+                $this->putFloat($y);
                 $this->putFloat($this->z);
                 $s->putMoveRotation($this->yaw, $this->headYaw, $this->pitch);
         }

@@ -69,6 +69,16 @@ class PrimedTNT extends Entity implements Explosive{
 		}else{
 			$this->fuse = 80;
 		}
+
+		/*
+		 * 1.0+ render the white pre-explosion flash from the fuse
+		 * length metadata (input key 22 -> DATA_FUSE_LENGTH 56) plus
+		 * the ignited flag (input key 21). Older clients flash on
+		 * their own - Binary::writeMetadata drops both inputs on
+		 * the 0.14/0.15 wire.
+		 */
+		$this->setDataProperty(21, self::DATA_TYPE_BYTE, 1);
+		$this->setDataProperty(22, self::DATA_TYPE_INT, max(0, (int) $this->fuse));
 	}
 
 
@@ -119,6 +129,9 @@ class PrimedTNT extends Entity implements Explosive{
 
 			$this->fuse -= $tickDiff;
 
+			// keep the 1.0+ flash countdown in sync
+			$this->setDataProperty(22, self::DATA_TYPE_INT, max(0, (int) $this->fuse));
+
 			if($this->fuse <= 0){
 				$this->kill();
 				$this->explode();
@@ -153,6 +166,7 @@ class PrimedTNT extends Entity implements Explosive{
 		$pk->speedY = $this->motionY;
 		$pk->speedZ = $this->motionZ;
 		$pk->metadata = $this->dataProperties;
+		$pk->metadataContext = 'tnt';
 		$player->dataPacket($pk);
 
 		parent::spawnTo($player);

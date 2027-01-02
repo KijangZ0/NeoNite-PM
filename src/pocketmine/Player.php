@@ -23,14 +23,19 @@ namespace pocketmine;
 
 use pocketmine\block\Block;
 use pocketmine\block\Air;
+use pocketmine\block\Cobweb;
 use pocketmine\block\Fire;
+use pocketmine\block\Ladder;
 use pocketmine\block\PressurePlate;
+use pocketmine\block\Vine;
+use pocketmine\block\Water;
 use pocketmine\command\CommandSender;
 use pocketmine\entity\Animal;
 use pocketmine\entity\Arrow;
 use pocketmine\entity\Attribute;
 use pocketmine\entity\AttributeMap;
 use pocketmine\entity\Boat;
+use pocketmine\entity\Creature;
 use pocketmine\entity\Effect;
 use pocketmine\entity\Entity;
 use pocketmine\entity\FishingHook;
@@ -98,6 +103,7 @@ use pocketmine\inventory\ShapedRecipe;
 use pocketmine\inventory\ShapelessRecipe;
 use pocketmine\item\enchantment\Enchantment;
 use pocketmine\item\FoodSource;
+use pocketmine\item\FilledMap;
 use pocketmine\item\Item;
 use pocketmine\item\Potion;
 use pocketmine\level\ChunkLoader;
@@ -108,6 +114,7 @@ use pocketmine\level\Position;
 use pocketmine\level\sound\BowShootSound;
 use pocketmine\level\sound\LaunchSound;
 use pocketmine\math\AxisAlignedBB;
+use pocketmine\math\Math;
 use pocketmine\math\Vector2;
 use pocketmine\math\Vector3;
 use pocketmine\metadata\MetadataValue;
@@ -124,6 +131,7 @@ use pocketmine\nbt\tag\StringTag;
 use pocketmine\network\Network;
 use pocketmine\network\Protocol;
 use pocketmine\network\ProtocolInfo as NetworkProtocolInfo;
+use pocketmine\network\protocol\AddEntityPacket;
 use pocketmine\network\protocol\AdventureSettingsPacket;
 use pocketmine\network\protocol\AnimatePacket;
 use pocketmine\network\protocol\AvailableCommandsPacket;
@@ -268,6 +276,38 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
 
         /** @var Vector3 */
         protected $newPosition;
+
+        /**
+         * The onGround flag of the move packet that newPosition was taken
+         * from.  Player fall damage is resolved from the CLIENT's flag and
+         * positions (vanilla 0.14.3 ServerNetworkHandler stores the
+         * packet's ground flag; the landing event fires from it), not from
+         * the server's own collision box test - the box test misses
+         * landings when move packets coalesce into one tick or when the
+         * server's block view desyncs, which made lethal falls survivable.
+         */
+        protected $newPositionOnGround = true;
+
+        /**
+         * Set when ANY move packet in the current server tick reported
+         * onGround=true.  Only the last move packet's position and ground
+         * flag survive in newPosition/newPositionOnGround, so a grounded
+         * landing packet followed by a jump packet in the same tick used to
+         * be lost - leaving a hopping player permanently "airborne" and
+         * tripping the anti-fly check.
+         */
+        protected $sawGroundMove = false;
+
+        /**
+         * Anvil result placements (from the anvil screen's inventory slots)
+         * that arrived before the CraftingEventPacket that creates the
+         * pending result.  Replayed once onResult succeeds; anything still
+         * unmatched is flushed as a normal player-inventory transaction on
+         * the next tick.
+         *
+         * @var array[]
+         */
+        private $pendingAnvilPlacements = [];
 
         protected $viewDistance;
         protected $chunksPerTick;
@@ -762,6 +802,94 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                         $this->startAirTicks = 5;
                 }
                 $this->inAirTicks = 0;
+        }
+
+        /**
+         * Player fall state is driven by processMovement from the client's
+         * move packets (positions + the client's own onGround flag), exactly
+         * like vanilla 0.14.3.  The server-side collision detection in
+         * Entity::move must not accumulate or resolve fall distance for
+         * players: its ground box test mis-detects landings (coalesced
+         * packets, stale block view) which made lethal falls survivable.
+         */
+        protected function updateFallState($distanceThisTick, $onGround){
+
+        }
+
+        /**
+         * Environments where the client's vertical physics are NOT plain
+         * free fall: falling through them accumulates no fall damage
+         * (vanilla), and the anti-fly expected-velocity comparison cannot
+         * model them, so both skip while inside.
+         *
+         * @return bool
+         */
+        protected function isInClientFallExemptBlock() : bool{
+                if($this->linkedType == 1){ //riding: the vehicle takes the landing
+                        return true;
+                }
+
+                $feetBlock = $this->level->getBlock($this->temporalVector->setComponents(Math::floorFloat($this->x), Math::floorFloat($this->y + 0.1), Math::floorFloat($this->z)));
+
+                return $feetBlock instanceof Water
+                        or $feetBlock instanceof Ladder
+                        or $feetBlock instanceof Vine
+                        or $feetBlock instanceof Cobweb;
+        }
+
+        /**
+         * Tight ground probe: is there solid support within 0.1 below the
+         * feet?  Used to clear the airborne state when the client's ground
+         * flag went stale (clients stop sending move packets once they come
+         * to rest, so the server may never see the grounded packet).
+         *
+         * @return bool
+         */
+        protected function isSupportedByGround() : bool{
+                /*
+                 * Probe a little wider than the hitbox and deeper than a
+                 * single tick's fall: when hopping on a block edge the
+                 * player's feet are already above the block on the tick the
+                 * check runs, and a sliver of support may be all that keeps
+                 * the client standing there.  A deep probe also keeps an
+                 * ordinary take-off classified as "just left the ground".
+                 */
+                $r = $this->width / 2 + 0.05;
+                $bb = new AxisAlignedBB($this->x - $r, $this->y - 0.5, $this->z - $r, $this->x + $r, $this->y, $this->z + $r);
+
+                return count($this->level->getCollisionBlocks($bb, true)) > 0;
+        }
+
+        /**
+         * Anti-fly check (per tick).  The velocity comparison assumes plain
+         * free fall from rest, so it must not run while the client physics
+         * differ (water/ladder/cobweb/riding) nor while the player is
+         * actually supported but the ground flag is stale - those false
+         * positives slammed standing players to the ground with repeated
+         * downward motion packets whenever the landing packet was never
+         * delivered (e.g. landing from a jump off a block edge).
+         */
+        protected function checkAntiFly(){
+                if($this->isSpectator() or $this->speed === null){
+                        return;
+                }
+
+                if($this->onGround or $this->isInClientFallExemptBlock() or $this->isSupportedByGround()){
+                        if($this->inAirTicks !== 0){
+                                $this->startAirTicks = 5;
+                        }
+                        $this->inAirTicks = 0;
+                        return;
+                }
+
+                if(!$this->allowFlight and $this->inAirTicks > 10 and !$this->isSleeping() and $this->getDataProperty(self::DATA_NO_AI) !== 1){
+                        $expectedVelocity = (-$this->gravity) / $this->drag - ((-$this->gravity) / $this->drag) * exp(-$this->drag * ($this->inAirTicks - $this->startAirTicks));
+                        $diff = ($this->speed->y - $expectedVelocity) ** 2;
+                        if(!$this->hasEffect(Effect::JUMP) and $diff > 0.6 and $expectedVelocity < $this->speed->y and !$this->server->getAllowFlight()){
+                                $this->setMotion($this->temporalVector->setComponents(0, $expectedVelocity, 0));
+                        }
+                }
+                ++$this->inAirTicks;
         }
 
         /**
@@ -1330,6 +1458,29 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                         return false;
                 }
 
+                /*
+                 * The 0.14-0.16 AddEntity wire position is the EYE
+                 * position (AddEntityPacket(Entity&) reads
+                 * Entity::getEyePos()); the packet's y is filled with
+                 * the feet position by the entity classes, so the eye
+                 * offset is attached here, once per packet (the
+                 * assignment is idempotent even when broadcast).
+                 * Creatures also get zero speeds: those clients simulate
+                 * received velocity locally, which fights the per-tick
+                 * absolute positions (the walking y jitter).
+                 */
+                if($packet instanceof AddEntityPacket and !$this->getProtocol()->has(NetworkProtocolInfo::CAP_MOVE_FEET)){
+                        $entity = $this->level !== null ? $this->level->getEntity($packet->eid) : null;
+                        if($entity !== null){
+                                $packet->eyeOffset = $entity->getVanillaEyeHeight();
+                                if($entity instanceof Creature){
+                                        $packet->speedX = 0.0;
+                                        $packet->speedY = 0.0;
+                                        $packet->speedZ = 0.0;
+                                }
+                        }
+                }
+
                 $timings = Timings::getSendDataPacketTimings($packet);
                 $timings->startTiming();
 
@@ -1838,6 +1989,9 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
         }
 
         protected function processMovement($tickDiff){
+                $sawGroundMove = $this->sawGroundMove;
+                $this->sawGroundMove = false;
+
                 if(!$this->isAlive() or !$this->spawned or $this->newPosition === null or $this->teleportPosition !== null){
                         $this->setMoving(false);
                         return;
@@ -1885,6 +2039,27 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                         $dy = $newPos->y - $this->y;
                         $dz = $newPos->z - $this->z;
 
+                        /*
+                         * Fall state comes from the client's positions and
+                         * its own onGround flag (the client ran the physics,
+                         * so it knows the landing even when packets coalesce
+                         * or the server's block view is stale).  Accumulate
+                         * the raw downward delta - INCLUDING the move that
+                         * lands - exactly like vanilla's updateFallState;
+                         * Entity::move's copy is a no-op for players.
+                         *
+                         * Vanilla zeroes the fall counter in water, on a
+                         * ladder/vine, in cobweb or while riding - see
+                         * isInClientFallExemptBlock.
+                         */
+                        if($dy < 0){
+                                if($this->isInClientFallExemptBlock()){
+                                        $this->fallDistance = 0;
+                                }else{
+                                        $this->fallDistance -= $dy;
+                                }
+                        }
+
                         $this->move($dx, $dy, $dz);
 
                         $diffX = $this->x - $newPos->x;
@@ -1914,6 +2089,30 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                 $radius = $this->width / 2;
                                 $this->boundingBox->setBounds($this->x - $radius, $this->y, $this->z - $radius, $this->x + $radius, $this->y + $this->height, $this->z + $radius);
                         }*/
+                }
+
+                /*
+                 * Resolve the landing from the client's ground flag, exactly
+                 * like vanilla's updateFallState: ANY grounded packet with a
+                 * pending fall distance fires the landing (walking downhill
+                 * resolves each 1-block step, a coalesced catch-up packet
+                 * resolves the whole fall), and the counter resets.  This
+                 * also covers packets that carry no movement at all.
+                 */
+                if(!$revert){
+                        if($this->newPositionOnGround or $sawGroundMove){
+                                if($this->fallDistance > 0){
+                                        //Landing in (shallow) water breaks the fall like the client expects.
+                                        $feet = $this->level->getBlock($this->temporalVector->setComponents(Math::floorFloat($this->x), Math::floorFloat($this->y + 0.1), Math::floorFloat($this->z)));
+                                        if($feet->getId() !== 8 and $feet->getId() !== 9){
+                                                $this->fall($this->fallDistance);
+                                        }
+                                }
+                                $this->resetFallDistance();
+                                $this->onGround = true;
+                        }else{
+                                $this->onGround = false;
+                        }
                 }
 
                 $from = new Location($this->lastX, $this->lastY, $this->lastZ, $this->lastYaw, $this->lastPitch, $this->level);
@@ -1953,7 +2152,7 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                         if($to->distanceSquared($ev->getTo()) > 0.01){ //If plugins modify the destination
                                                 $this->teleport($ev->getTo());
                                         }else{
-                                                $this->addMovement($this->x, $this->y + $this->getEyeHeight(), $this->z, $this->yaw, $this->pitch, $this->yaw);
+                                                $this->addMovement($this->x, $this->y, $this->z, $this->yaw, $this->pitch, $this->yaw, $this->getEyeHeight());
                                         }
 
                                         if($this->fishingHook instanceof FishingHook){
@@ -1995,9 +2194,9 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                 $this->newPosition = null;
         }
 
-        public function addMovement($x, $y, $z, $yaw, $pitch, $headYaw = null){
+        public function addMovement($x, $y, $z, $yaw, $pitch, $headYaw = null, $eyeHeight = 0.0){
                 if($this->chunk !== null){
-                        $this->level->addPlayerMovement($this->chunk->getX(), $this->chunk->getZ(), $this->id, $x, $y, $z, $yaw, $pitch, $this->onGround, $headYaw === null ? $yaw : $headYaw);
+                        $this->level->addPlayerMovement($this->chunk->getX(), $this->chunk->getZ(), $this->id, $x, $y, $z, $yaw, $pitch, $this->onGround, $headYaw === null ? $yaw : $headYaw, $eyeHeight);
                 }
         }
 
@@ -2140,33 +2339,10 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                         }
 
                         if($this->server->antiFly){
-                                if(!$this->isSpectator() and $this->speed !== null){
-                                        if($this->onGround){
-                                                if($this->inAirTicks !== 0){
-                                                        $this->startAirTicks = 5;
-                                                }
-                                                $this->inAirTicks = 0;
-                                        }else{
-                                                if(!$this->allowFlight and $this->inAirTicks > 10 and !$this->isSleeping() and $this->getDataProperty(self::DATA_NO_AI) !== 1){
-                                                        //expectedVelocity here is not calculated correctly
-                                                        //This causes players to fall too fast when bouncing on slime when antiFly is enabled
-                                                        $expectedVelocity = (-$this->gravity) / $this->drag - ((-$this->gravity) / $this->drag) * exp(-$this->drag * ($this->inAirTicks - $this->startAirTicks));
-                                                        $diff = ($this->speed->y - $expectedVelocity) ** 2;
-                                                        if(!$this->hasEffect(Effect::JUMP) and $diff > 0.6 and $expectedVelocity < $this->speed->y and !$this->server->getAllowFlight()){
-                                                                $this->setMotion($this->temporalVector->setComponents(0, $expectedVelocity, 0));
-                                                                /*if($this->inAirTicks < 1000){
-
-                                                                }elseif($this->kick("Flying is not enabled on this server")){
-                                                                        $this->timings->stopTiming();
-                                                                        return false;
-                                                                }*/
-                                                        }
-                                                }
-                                                ++$this->inAirTicks;
-                                        }
-                                }
+                                $this->checkAntiFly();
                         }
 
+                        $this->flushPendingAnvilPlacements();
                         if($this->getTransactionQueue() !== null){
                                 $this->getTransactionQueue()->execute();
                         }
@@ -2566,6 +2742,16 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                 $pk->radius = ($this->server->chunkRadius != -1) ? $this->server->chunkRadius : $packet->radius;
                                 $this->dataPacket($pk);
                                 break;
+                        case NetworkProtocolInfo::V100_MAP_INFO_REQUEST_PACKET:
+                                //the client ticks a held filled map (or one in an
+                                //item frame) whose local saved-data slot it does not
+                                //have yet and asks for the image; vanilla answers
+                                //with the id announce followed by the full data
+                                if($this->spawned === false or !$this->isAlive()){
+                                        break;
+                                }
+                                $this->server->getMapManager()->sendMapInfo($this, $packet->mapId);
+                                break;
                         case ProtocolInfo::PLAYER_INPUT_PACKET:
                                 break;
                         case ProtocolInfo::LOGIN_PACKET:
@@ -2710,6 +2896,12 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
 
                                         $this->setRotation($packet->yaw, $packet->pitch);
                                         $this->newPosition = $newPos;
+                                        $this->newPositionOnGround = (bool) $packet->onGround;
+                                        if($packet->onGround){
+                                                //remember a grounded packet even if a later move packet
+                                                //in the same server tick overwrites newPositionOnGround
+                                                $this->sawGroundMove = true;
+                                        }
                                 }
                                 $this->forceMovement = null;
 
@@ -3002,6 +3194,34 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                                 }else{
                                                         $thrownPotion->spawnToAll();
                                                 }
+                                        }elseif($item->getId() == Item::EMPTY_MAP){
+                                                //vanilla EmptyMapItem::use(): create the map
+                                                //data centered on the player (scale 0, this
+                                                //dimension), bind a filled map item to it and
+                                                //announce the new id so the client creates its
+                                                //local saved-data slot for it
+                                                $map = $this->server->getMapManager()->createMap($this->level, $this, 0);
+
+                                                $mapItem = Item::get(Item::FILLED_MAP, 0, 1);
+                                                if($mapItem instanceof FilledMap){
+                                                        $mapItem->setMapId($map->mapId);
+                                                }
+
+                                                if($this->isCreative()){
+                                                        //creative players keep the empty map
+                                                        $this->getInventory()->addItem(clone $mapItem);
+                                                }else{
+                                                        $item->setCount($item->getCount() - 1);
+                                                        $this->inventory->setItemInHand($item->getCount() > 0 ? $item : Item::get(Item::AIR));
+
+                                                        $extra = $this->getInventory()->addItem($mapItem);
+                                                        if(count($extra) > 0){
+                                                                //no room: drop it rather than void it
+                                                                $this->level->dropItem($this, $mapItem);
+                                                        }
+                                                }
+
+                                                $this->dataPacket($map->createAnnouncePacket());
                                         }
 
                                         $this->setDataFlag(self::DATA_FLAGS, self::DATA_FLAG_ACTION, true);
@@ -3370,8 +3590,17 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                 }
 
                                 if($packet->action === InteractPacket::ACTION_RIGHT_CLICK){
-                                        if($target instanceof Animal and $this->getInventory()->getItemInHand()){
-                                                //TODO: Feed
+                                        /*
+                                         * Right-click on an entity: the mob decides what
+                                         * the held item means (Animal::onRightClick -
+                                         * breeding food, shears on a sheep, an empty
+                                         * bucket on a cow, bones/fish for taming, the
+                                         * empty-hand sit toggle on tamed pets).
+                                         */
+                                        if($target instanceof Entity and $target->isAlive()
+                                                        and $this->canInteract($target, 8)
+                                                        and $target->onRightClick($this, $this->inventory->getItemInHand())){
+                                                //handled by the entity
                                         }
                                         break;
                                 }
@@ -3568,10 +3797,23 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                 if($this->spawned === false or $packet->windowid === 0){
                                         break;
                                 }
+                                $wasAnvil = $this->craftingType === self::CRAFTING_ANVIL;
                                 $this->craftingType = self::CRAFTING_SMALL;
                                 if(isset($this->windowIndex[$packet->windowid])){
                                         $this->server->getPluginManager()->callEvent(new InventoryCloseEvent($this->windowIndex[$packet->windowid], $this));
                                         $this->removeWindow($this->windowIndex[$packet->windowid]);
+                                }elseif($wasAnvil and $packet->windowid === 255){
+                                        /* 0.14 clients close the anvil with their hardcoded
+                                         * container id 255 - close the server-side anvil so
+                                         * its pending result is settled before the floating
+                                         * inventory is dropped below. */
+                                        foreach($this->windowIndex as $window){
+                                                if($window instanceof AnvilInventory){
+                                                        $this->server->getPluginManager()->callEvent(new InventoryCloseEvent($window, $this));
+                                                        $this->removeWindow($window);
+                                                        break;
+                                                }
+                                        }
                                 }
 
                                 /**
@@ -3620,14 +3862,26 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                                 }
                                         }
 
-                                        if($recipe === null){
-                                                //Item renamed
-                                                if(!$anvilInventory->onRename($this, $packet->output[0])){
-                                                        $this->getServer()->getLogger()->debug($this->getName()." failed to rename an item in an anvil");
+                                        if(isset($packet->output[0])){
+                                                /*
+                                                 * Rename, repair (combine / material) and
+                                                 * enchantment merging all arrive here: the
+                                                 * client computes the anvil result itself and
+                                                 * reports it, whatever "recipe" id it puts on
+                                                 * the packet.  The server re-computes and
+                                                 * validates it (AnvilInventory::onResult).
+                                                 */
+                                                if(!$anvilInventory->onResult($this, $packet->output[0])){
+                                                        $this->getServer()->getLogger()->debug($this->getName()." failed to take an anvil result");
                                                         $this->inventory->sendContents($this);
+                                                        $anvilInventory->sendContents($this);
+                                                }else{
+                                                        $this->replayPendingAnvilPlacements($anvilInventory);
                                                 }
                                         }else{
-                                                //TODO: Anvil crafting recipes
+                                                $this->getServer()->getLogger()->debug($this->getName()." sent an anvil result with no output item");
+                                                $this->inventory->sendContents($this);
+                                                $anvilInventory->sendContents($this);
                                         }
                                         break;
                                 }elseif(($recipe instanceof BigShapelessRecipe or $recipe instanceof BigShapedRecipe) and $this->craftingType === 0){
@@ -3635,9 +3889,75 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                         $this->inventory->sendContents($this);
                                         break;
                                 }elseif($recipe === null){
-                                        $this->server->getLogger()->debug("Null (unknown) crafting recipe received from ".$this->getName()." for ".$packet->output[0]);
-                                        $this->inventory->sendContents($this);
-                                        break;
+                                        if(!$this->getProtocol()->has(NetworkProtocolInfo::CAP_VARINT_WIRE) and isset($packet->output[0])){
+                                                /*
+                                                 * 0.14 and 0.15 clients craft against their own hardcoded
+                                                 * recipe book and report recipe ids that are an md5 over
+                                                 * the client's item instances - no server can know them,
+                                                 * so client-side crafting would always die on the lookup.
+                                                 * Match a server recipe by the reported result instead;
+                                                 * the ingredient verification further down keeps it
+                                                 * honest (the player must actually hold the ingredients).
+                                                 */
+                                                foreach($this->server->getCraftingManager()->getRecipesByResult($packet->output[0]) as $candidate){
+                                                        $have = [];
+                                                        foreach($this->inventory->getContents() as $slot => $i){
+                                                                if($i->getId() !== 0){
+                                                                        $have[$slot] = $i->getCount();
+                                                                }
+                                                        }
+
+                                                        $candidateOk = true;
+                                                        foreach($candidate->getIngredientList() as $ingredient){
+                                                                if($ingredient->getId() === 0){
+                                                                        continue;
+                                                                }
+
+                                                                $found = false;
+                                                                foreach($this->inventory->getContents() as $slot => $i){
+                                                                        $reserved = isset($have[$slot]) ? $have[$slot] : $i->getCount();
+                                                                        if($reserved >= $ingredient->getCount() and $ingredient->deepEquals($i, $ingredient->getDamage() !== null)){
+                                                                                $have[$slot] = $reserved - $ingredient->getCount();
+                                                                                $found = true;
+                                                                                break;
+                                                                        }
+                                                                }
+
+                                                                if(!$found){
+                                                                        $candidateOk = false;
+                                                                        break;
+                                                                }
+                                                        }
+
+                                                        if($candidateOk){
+                                                                $recipe = $candidate;
+                                                                break;
+                                                        }
+                                                }
+                                        }
+
+                                        if($recipe === null and $packet->output[0] instanceof FilledMap){
+                                                /*
+                                                 * The vanilla map recipes are hardcoded in the 0.14/0.15
+                                                 * clients (Recipes::_addMapRecipes), so their crafting
+                                                 * grids offer locator / copy / zoom combines whose recipe
+                                                 * ids are md5s the server cannot know - the same reason
+                                                 * the by-result fallback above exists.  Later clients
+                                                 * only offer server-sent recipes, but if one reports a
+                                                 * map combine with an unknown id anyway, the same
+                                                 * ingredient-verified handler serves it.
+                                                 */
+                                                if($this->handleMapCraft($packet->input, $packet->output[0])){
+                                                        $timings->stopTiming();
+                                                        return;
+                                                }
+                                        }
+
+                                        if($recipe === null){
+                                                $this->server->getLogger()->debug("Null (unknown) crafting recipe received from ".$this->getName()." for ".$packet->output[0]);
+                                                $this->inventory->sendContents($this);
+                                                break;
+                                        }
                                 }
 
                                 /** @var Item $item */
@@ -3885,6 +4205,17 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                         if($packet->slot >= $this->inventory->getSize()){
                                                 break;
                                         }
+                                        if($this->craftingType === self::CRAFTING_ANVIL){
+                                                if($this->settlePendingAnvilResult($packet->slot, $packet->item)){
+                                                        //an anvil result the client placed into its inventory;
+                                                        //settled directly (see settlePendingAnvilResult)
+                                                        break;
+                                                }
+                                                $openAnvil = $this->getOpenAnvilInventory();
+                                                if($openAnvil !== null and $this->tryResolveClientAnvilResult($packet->slot, $packet->item, $openAnvil)){
+                                                        break;
+                                                }
+                                        }
                                         $transaction = new BaseTransaction($this->inventory, $packet->slot, $packet->item);
                                 }elseif($packet->windowid === ContainerSetContentPacket::SPECIAL_ARMOR){ //Our armor
                                         if($packet->slot >= 4){
@@ -3905,7 +4236,67 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                                                 $inv->onEnchant($this, $inv->getItem($packet->slot), $packet->item);
                                         }
 
+                                        if($inv instanceof AnvilInventory and $packet->slot >= $inv->getSize()){
+                                                /*
+                                                 * Some client versions address the anvil screen's
+                                                 * INVENTORY slots through the anvil window id with a
+                                                 * combined slot index.  Map it to the real player
+                                                 * inventory slot and settle the pending result; an
+                                                 * early placement (before the CraftingEventPacket)
+                                                 * is buffered and replayed after onResult.  It must
+                                                 * NEVER fall through to a BaseTransaction on the
+                                                 * 3-slot AnvilInventory: that out-of-range slot used
+                                                 * to consume the floating result without storing it.
+                                                 */
+                                                $realSlot = $packet->slot - $inv->getSize();
+                                                if($realSlot >= $this->inventory->getSize()){
+                                                        $realSlot = -1;
+                                                }
+                                                if($this->settlePendingAnvilResult($realSlot, $packet->item, true)){
+                                                        break;
+                                                }
+                                                if($realSlot >= 0 and $this->tryResolveClientAnvilResult($realSlot, $packet->item, $inv)){
+                                                        break;
+                                                }
+                                                if($realSlot < 0){
+                                                        break;
+                                                }
+                                                $this->getTransactionQueue()->addTransaction(new BaseTransaction($this->inventory, $realSlot, $packet->item));
+                                                break;
+                                        }
+
                                         $transaction = new BaseTransaction($inv, $packet->slot, $packet->item, $achievements);
+                                }elseif($packet->windowid === 255 and $this->craftingType === self::CRAFTING_ANVIL){
+                                        /*
+                                         * 0.14 clients address the anvil screen with their
+                                         * hardcoded container-manager id 255 (libminecraftpe
+                                         * builds the anvil manager with ContainerID -1)
+                                         * instead of the server-assigned window id - route
+                                         * those to the open anvil.  Slot indices beyond the
+                                         * anvil's own 3 slots address the screen's inventory
+                                         * area, so treat them as pending-result placements.
+                                         */
+                                        $anvil = null;
+                                        foreach($this->windowIndex as $window){
+                                                if($window instanceof AnvilInventory){
+                                                        $anvil = $window;
+                                                        break;
+                                                }
+                                        }
+                                        if($anvil !== null){
+                                                if($packet->slot >= $anvil->getSize()){
+                                                        $realSlot = $packet->slot - $anvil->getSize();
+                                                        if($realSlot >= $this->inventory->getSize()){
+                                                                $realSlot = -1;
+                                                        }
+                                                        $settled = $this->settlePendingAnvilResult($realSlot, $packet->item, true);
+                                                        if(!$settled and $realSlot >= 0 and $this->tryResolveClientAnvilResult($realSlot, $packet->item, $anvil)){
+                                                        }
+                                                }else{
+                                                        $this->getTransactionQueue()->addTransaction(new BaseTransaction($anvil, $packet->slot, $packet->item));
+                                                }
+                                        }
+                                        break;
                                 }else{
                                         //Client sent a transaction for a window which the server doesn't think they have open
                                         break;
@@ -4082,6 +4473,524 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
                 $this->level->dropItem($this->add(0, 1.3, 0), $item, $motion, 40);
 
                 $this->setDataFlag(self::DATA_FLAGS, self::DATA_FLAG_ACTION, false);
+        }
+
+        /**
+         * Compare two items logically: id, damage and enchantments match,
+         * raw NBT bytes ignored.  The anvil result the client places into
+         * its inventory is logically the item the server handed out, but
+         * the client's own NBT serialization (tag order, list key layout)
+         * need not be byte-identical to the CraftingEventPacket's copy -
+         * and the normal transaction path byte-compares NBT.
+         *
+         * @param Item $a
+         * @param Item $b
+         *
+         * @return bool
+         */
+        protected function itemsLogicallyEqual(Item $a, Item $b) : bool{
+                if($a->getId() !== $b->getId() or (int) $a->getDamage() !== (int) $b->getDamage()){
+                        return false;
+                }
+
+                $map = function(Item $item){
+                        $m = [];
+                        foreach($item->getEnchantments() as $e){
+                                $m[$e->getId()] = $e->getLevel();
+                        }
+
+                        return $m;
+                };
+
+                return $map($a) == $map($b);
+        }
+
+        /**
+         * Strict logical comparison including the fields an anvil operation
+         * changes (custom name, repair cost, enchantments, count).  Used to
+         * tell "putting a picked-up stack back" apart from "placing an anvil
+         * result derived from that stack".
+         *
+         * @param Item $a
+         * @param Item $b
+         *
+         * @return bool
+         */
+        protected function itemsStrictlyEqual(Item $a, Item $b) : bool{
+                if($a->getId() !== $b->getId() or (int) $a->getDamage() !== (int) $b->getDamage() or $a->getCount() !== $b->getCount()){
+                        return false;
+                }
+                if($a->hasCustomName() !== $b->hasCustomName()){
+                        return false;
+                }
+                if($a->hasCustomName() and $a->getCustomName() !== $b->getCustomName()){
+                        return false;
+                }
+                if($a->getRepairCost() !== $b->getRepairCost()){
+                        return false;
+                }
+
+                return $this->itemsLogicallyEqual($a, $b);
+        }
+
+        /**
+         * @return AnvilInventory|null
+         */
+        protected function getOpenAnvilInventory(){
+                foreach($this->windowIndex as $window){
+                        if($window instanceof AnvilInventory){
+                                return $window;
+                        }
+                }
+
+                return null;
+        }
+
+        /**
+         * The 0.15 client keeps the anvil screen entirely client-side: it
+         * never sends ContainerSetSlot packets for the anvil's 3 slots and
+         * no CraftingEventPacket.  Instead the target (and sacrifice) are
+         * picked up from the player inventory (ending up in the floating
+         * inventory) and the finished result is placed straight back into a
+         * player inventory slot.  Reconstruct the operation from the floating
+         * items, validate it with the same vanilla rules as onResult() and
+         * commit it (XP + consumed inputs + result in the chosen slot).
+         *
+         * Ordinary placements are left alone: if the placed item is identical
+         * to a floating stack, or no floating stack can produce the claimed
+         * result through computeResult(), this returns false and the normal
+         * BaseTransaction path handles the packet.
+         *
+         * @param int            $slot real player inventory slot
+         * @param Item           $item the item exactly as the client serialized it
+         * @param AnvilInventory $anvil
+         *
+         * @return bool true when the packet was consumed as an anvil result
+         */
+        protected function tryResolveClientAnvilResult($slot, Item $item, AnvilInventory $anvil) : bool{
+                if($item->getId() === Item::AIR or $this->craftingType !== self::CRAFTING_ANVIL){
+                        return false;
+                }
+                if($anvil->getPendingResult() !== null){
+                        return false; //a real CraftingEvent pending result takes precedence
+                }
+                if($slot < 0 or $slot >= $this->inventory->getSize()){
+                        return false;
+                }
+
+                $floating = $this->getFloatingInventory();
+                $contents = [];
+                foreach($floating->getContents() as $index => $floatingItem){
+                        if($floatingItem->getId() !== Item::AIR and $floatingItem->getCount() > 0){
+                                $contents[$index] = $floatingItem;
+                        }
+                }
+                if(count($contents) === 0){
+                        return false;
+                }
+
+                foreach($contents as $floatingItem){
+                        if($this->itemsStrictlyEqual($floatingItem, $item)){
+                                /*
+                                 * Just putting a picked-up stack back - EXCEPT that
+                                 * a map combine's result is strictly equal to its
+                                 * source map by every field the comparison sees:
+                                 * the locator flag and the scaling marker only
+                                 * live in the NBT.  A map whose tag set, locator
+                                 * state or map id differs from the floating copy
+                                 * is a combine result, not a put-back.
+                                 */
+                                if($floatingItem instanceof FilledMap and $item instanceof FilledMap){
+                                        $floatingTag = $floatingItem->getNamedTag();
+                                        $itemTag = $item->getNamedTag();
+                                        $floatingCount = $floatingTag !== null ? $floatingTag->getCount() : 0;
+                                        $itemCount = $itemTag !== null ? $itemTag->getCount() : 0;
+                                        if($floatingItem->getMapId() === $item->getMapId()
+                                                        and !$floatingItem->isLocator() === !$item->isLocator()
+                                                        and $floatingCount === $itemCount){
+                                                return false; //the very same map going back
+                                        }
+                                        continue; //a changed copy: keep resolving as a combine
+                                }
+
+                                return false; //just putting a picked-up stack back
+                        }
+                }
+
+                $existing = $this->inventory->getItem($slot);
+                $indices = array_keys($contents);
+
+                foreach($indices as $targetIndex){
+                        $target = $contents[$targetIndex];
+                        if($target->getId() !== $item->getId()){
+                                continue;
+                        }
+
+                        //candidate sacrifice slots: none (rename / repair-less), or any other floating stack
+                        $sacrificeCandidates = [null];
+                        foreach($indices as $otherIndex){
+                                if($otherIndex !== $targetIndex){
+                                        $sacrificeCandidates[] = $otherIndex;
+                                }
+                        }
+
+                        foreach($sacrificeCandidates as $sacrificeIndex){
+                                $sacrifice = $sacrificeIndex === null ? Item::get(Item::AIR, 0, 0) : $contents[$sacrificeIndex];
+                                $computed = $anvil->computeResult($this, $target, $sacrifice, $item);
+                                if($computed === null){
+                                        continue;
+                                }
+                                $result = $computed["result"];
+
+                                //validate the destination slot exactly like settlePendingAnvilResult()
+                                if($existing->getId() === Item::AIR){
+                                        if($item->getCount() !== $result->getCount()){
+                                                continue;
+                                        }
+                                }elseif($this->itemsLogicallyEqual($existing, $result)){
+                                        if($item->getCount() !== $existing->getCount() + $result->getCount()){
+                                                continue;
+                                        }
+                                }else{
+                                        continue;
+                                }
+
+                                $cost = $computed["cost"];
+                                $materialCost = $computed["materialCost"];
+                                if(!$this->isCreative() and $this->getXpLevel() < $cost){
+                                        continue;
+                                }
+
+                                //Commit atomically: XP, floating inputs, then the destination slot
+                                if(!$this->isCreative()){
+                                        if(!$this->takeXpLevel($cost)){
+                                                return false;
+                                        }
+                                }
+
+                                $floating->setItem($targetIndex, Item::get(Item::AIR, 0, 0), false);
+                                if($sacrificeIndex !== null){
+                                        $left = $sacrifice->getCount() - max(1, $materialCost);
+                                        if($left > 0){
+                                                $leftover = clone $sacrifice;
+                                                $leftover->setCount($left);
+                                                $floating->setItem($sacrificeIndex, $leftover, false);
+                                        }else{
+                                                $floating->setItem($sacrificeIndex, Item::get(Item::AIR, 0, 0), false);
+                                        }
+                                }
+
+                                /*
+                                 * A map zoom-out's real result is a DIFFERENT item
+                                 * than the client computed (a fresh map id), so the
+                                 * server's item goes into the slot - the slot update
+                                 * overwrites the client's stale copy and it will ask
+                                 * for the new map's info when it renders.
+                                 */
+                                $deliver = (isset($computed["deliver"]) and $computed["deliver"] instanceof Item) ? $computed["deliver"] : $item;
+                                $this->inventory->setItem($slot, $deliver);
+
+                                return true;
+                        }
+                }
+
+                return false;
+        }
+
+        /**
+         * Vanilla map craft (0.14/0.15 crafting grid): one filled map
+         * combined with a compass (locator), empty maps (copy) or eight
+         * paper (zoom out), validated and served like the by-result
+         * crafting fallback - the ingredients must be in the inventory.
+         *
+         * @param Item[] $input  the client's consumed ingredient list
+         * @param Item   $output the client's computed result
+         *
+         * @return bool true when the craft was accepted and served
+         */
+        protected function handleMapCraft(array $input, Item $output){
+                if(!$output instanceof FilledMap){
+                        return false;
+                }
+
+                $match = FilledMap::matchCraftRecipe($input);
+                if($match === null){
+                        return false;
+                }
+
+                /** @var FilledMap $map */
+                $map = $match["map"];
+                $extras = (int) $match["extras"];
+
+                if($output->getMapId() !== $map->getMapId()){
+                        return false; //must copy the source map's id
+                }
+
+                $manager = $this->server->getMapManager();
+                $data = $map->getMapInfo($manager);
+
+                switch($match["kind"]){
+                        case "upgrade":
+                                if($output->getCount() !== 1 or !$output->isLocator()){
+                                        return false;
+                                }
+                                $result = $output; //the client's own bytes carry the flag
+                                break;
+
+                        case "clone":
+                                //vanilla assemble(): one stack of (empty maps + 1)
+                                if($output->getCount() !== $extras + 1){
+                                        return false;
+                                }
+                                $result = $output;
+                                break;
+
+                        case "extend":
+                        default:
+                                if($output->getCount() !== 1 or $data === null){
+                                        return false;
+                                }
+                                $newMap = $manager->createMapAt($data->xCenter, $data->zCenter, $data->scale + 1, $data->dimension);
+                                $result = Item::get(Item::FILLED_MAP, $map->getDamage(), 1);
+                                if($result instanceof FilledMap){
+                                        $result->setMapId($newMap->mapId);
+                                        if($map->isLocator()){
+                                                $result->setLocator();
+                                        }
+                                }
+                                $this->dataPacket($newMap->createAnnouncePacket());
+                                break;
+                }
+
+                /*
+                 * Consume the ingredients from the inventory like the
+                 * crafting fallback does: the source map plus the
+                 * combine material.  Anything missing rejects the craft.
+                 */
+                $contents = $this->inventory->getContents();
+
+                $consume = function(Item $needle, $count, $checkDamage = true) use (&$contents){
+                        if($count <= 0){
+                                return true;
+                        }
+                        foreach($contents as $slot => $item){
+                                if($item->getId() !== $needle->getId()){
+                                        continue;
+                                }
+                                if($checkDamage and $item->getDamage() != $needle->getDamage()){
+                                        continue;
+                                }
+                                if($needle instanceof FilledMap){
+                                        if(!($item instanceof FilledMap) or $item->getMapId() !== $needle->getMapId()){
+                                                continue;
+                                        }
+                                }
+                                if($item->getCount() < $count){
+                                        continue;
+                                }
+                                if($item->getCount() === $count){
+                                        unset($contents[$slot]);
+                                }else{
+                                        $left = clone $item;
+                                        $left->setCount($item->getCount() - $count);
+                                        $contents[$slot] = $left;
+                                }
+
+                                return true;
+                        }
+
+                        return false;
+                };
+
+                if(!$consume($map, 1)){
+                        return false;
+                }
+
+                switch($match["kind"]){
+                        case "upgrade":
+                                $material = Item::get(Item::COMPASS, 0, 1);
+                                $materialCount = 1;
+                                break;
+                        case "clone":
+                                $material = Item::get(Item::EMPTY_MAP, 0, 1);
+                                $materialCount = $extras;
+                                break;
+                        default:
+                                $material = Item::get(Item::PAPER, 0, 1);
+                                $materialCount = 8;
+                                break;
+                }
+
+                if(!$consume($material, $materialCount, false)){
+                        return false;
+                }
+
+                $this->inventory->setContents($contents);
+
+                $extraItems = $this->inventory->addItem($result);
+                if(count($extraItems) > 0){
+                        foreach($extraItems as $leftOver){
+                                $this->level->dropItem($this, $leftOver);
+                        }
+                }
+
+                return true;
+        }
+
+        /**
+         * A client that just took an anvil result follows up with slot
+         * packets placing it into its inventory - the exact window id and
+         * slot numbering differ between client versions (window 0, or the
+         * anvil window with a combined screen slot index), and the carried
+         * item's NBT bytes need not match the server's floating copy.
+         * This settles such a placement directly and exactly once.
+         *
+         * @param int  $slot         real inventory slot, or -1 for "first free slot"
+         * @param Item $item         the item exactly as the client serialized it
+         * @param bool $bufferOnMiss buffer the placement when the CraftingEventPacket
+         *                           (which creates pendingResult) has not arrived yet
+         *
+         * @return bool true when the packet was consumed
+         */
+        protected function settlePendingAnvilResult($slot, Item $item, bool $bufferOnMiss = false) : bool{
+                if($item->getId() === Item::AIR){
+                        return false;
+                }
+
+                $anvil = null;
+                foreach($this->windowIndex as $window){
+                        if($window instanceof AnvilInventory){
+                                $anvil = $window;
+                                break;
+                        }
+                }
+                if($anvil === null){
+                        return false;
+                }
+
+                $pending = $anvil->getPendingResult();
+                if($pending === null){
+                        if($bufferOnMiss and $this->craftingType === self::CRAFTING_ANVIL){
+                                /*
+                                 * The client placed the result before its
+                                 * CraftingEventPacket was handled (packet order
+                                 * differs between client versions / batches).
+                                 * Hold it until onResult succeeds instead of
+                                 * letting it fall into a transaction that cannot
+                                 * see the floating result yet.
+                                 */
+                                $this->pendingAnvilPlacements[] = ["slot" => $slot, "item" => clone $item];
+
+                                return true;
+                        }
+
+                        return false;
+                }
+
+                if(!$this->itemsLogicallyEqual($item, $pending)){
+                        return false;
+                }
+
+                if(!$this->getFloatingInventory()->contains($pending)){
+                        /*
+                         * The floating copy is already gone - the result was
+                         * delivered through the normal transaction path (or
+                         * dropped).  Just retire the pending record.
+                         */
+                        $anvil->clearPendingResult();
+
+                        return false;
+                }
+
+                if($slot === -1){
+                        $slot = $this->inventory->firstEmpty();
+                        if($slot === -1){
+                                return false; //nowhere to settle; the close fallback will handle it
+                        }
+                        $target = Item::get(Item::AIR, 0, 0);
+                }else{
+                        $target = $this->inventory->getItem($slot);
+                }
+
+                if($target->getId() === Item::AIR){
+                        if($item->getCount() !== $pending->getCount()){
+                                return false;
+                        }
+                }elseif($this->itemsLogicallyEqual($target, $pending)){
+                        if($item->getCount() !== $target->getCount() + $pending->getCount()){
+                                return false;
+                        }
+                }else{
+                        return false;
+                }
+
+                $this->getFloatingInventory()->removeItem($pending);
+
+                /*
+                 * The client's own serialization is authoritative for later
+                 * syncs - except for a map zoom-out, whose pending result is
+                 * a different map id than the stale item the client placed.
+                 */
+                if($item instanceof FilledMap and $pending instanceof FilledMap
+                                and $item->getMapId() !== $pending->getMapId()){
+                        $this->inventory->setItem($slot, $pending);
+                }else{
+                        $this->inventory->setItem($slot, $item);
+                }
+                $anvil->clearPendingResult();
+
+                return true;
+        }
+
+        /**
+         * Replay anvil-screen placements that arrived before the CraftingEventPacket
+         * created the pending result.  Whatever no longer matches is handed to the
+         * normal transaction queue as a player-inventory move so it is not lost.
+         *
+         * @param AnvilInventory $anvil
+         */
+        protected function replayPendingAnvilPlacements(AnvilInventory $anvil){
+                if(count($this->pendingAnvilPlacements) === 0){
+                        return;
+                }
+
+                $placements = $this->pendingAnvilPlacements;
+                $this->pendingAnvilPlacements = [];
+
+                foreach($placements as $placement){
+                        if($this->settlePendingAnvilResult($placement["slot"], $placement["item"])){
+                                continue;
+                        }
+                        if($placement["slot"] >= 0){
+                                $this->getTransactionQueue()->addTransaction(new BaseTransaction($this->inventory, $placement["slot"], $placement["item"]));
+                        }
+                }
+        }
+
+        /**
+         * Flush any buffered anvil-screen placements that were not consumed by a
+         * CraftingEventPacket (ordinary inventory moves made through the anvil screen).
+         */
+        protected function flushPendingAnvilPlacements(){
+                if(count($this->pendingAnvilPlacements) === 0){
+                        return;
+                }
+
+                $placements = $this->pendingAnvilPlacements;
+                $this->pendingAnvilPlacements = [];
+
+                foreach($placements as $placement){
+                        if($this->settlePendingAnvilResult($placement["slot"], $placement["item"])){
+                                continue;
+                        }
+                        if($placement["slot"] >= 0){
+                                $this->getTransactionQueue()->addTransaction(new BaseTransaction($this->inventory, $placement["slot"], $placement["item"]));
+                        }
+                }
+        }
+
+        public function clearPendingAnvilPlacements(){
+                $this->pendingAnvilPlacements = [];
         }
 
         /**
@@ -4478,7 +5387,7 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
 
         public function setHealth($amount){
                 parent::setHealth($amount);
-                if($this->spawned === true){
+                if($this->spawned === true and $this->getAttributeMap() !== null){
                         $this->foodTick = 0;
                         $this->getAttributeMap()->getAttribute(Attribute::HEALTH)->setMaxValue($this->getMaxHealth())->setValue($amount, true);
                 }
@@ -4710,6 +5619,9 @@ class Player extends Human implements CommandSender, InventoryHolder, ChunkLoade
 
         public function removeWindow(Inventory $inventory){
                 $inventory->close($this);
+                if($inventory instanceof AnvilInventory){
+                        $this->clearPendingAnvilPlacements();
+                }
                 if($this->windows->contains($inventory)){
                         $id = $this->windows[$inventory];
                         $this->windows->detach($this->windowIndex[$id]);

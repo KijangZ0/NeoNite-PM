@@ -109,13 +109,13 @@ final class Protocol{
                                         | ProtocolInfo::CAP_PACK_LSHORT
                                         | ProtocolInfo::CAP_PACK_STACK
                                         | ProtocolInfo::CAP_CHUNK_SECTIONS
-                                        | ProtocolInfo::CAP_MAXAIR_43
                                         | ProtocolInfo::CAP_SELF_EID_REAL
                                         | ProtocolInfo::CAP_SOUND_RENUMBERED
                                         | ProtocolInfo::CAP_LEVEL_SOUND_EXTRA
                                         | ProtocolInfo::CAP_PARTICLE_RENUMBERED
                                         | ProtocolInfo::CAP_MOUSEOVER_ACK
-                                        | ProtocolInfo::CAP_SERVER_SWING;
+                                        | ProtocolInfo::CAP_SERVER_SWING
+                                        | ProtocolInfo::CAP_MOVE_FEET;
                                 break;
 
                         case ProtocolInfo::V110:
@@ -166,7 +166,8 @@ final class Protocol{
                                         | ProtocolInfo::CAP_BLOCK_BREAK_EVENTS
                                         | ProtocolInfo::CAP_PARTICLE_RENUMBERED
                                         | ProtocolInfo::CAP_MOUSEOVER_ACK
-                                        | ProtocolInfo::CAP_SERVER_SWING;
+                                        | ProtocolInfo::CAP_SERVER_SWING
+                                        | ProtocolInfo::CAP_MOVE_FEET;
                                 break;
 
                         default:

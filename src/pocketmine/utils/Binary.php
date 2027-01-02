@@ -91,6 +91,104 @@ class Binary{
                         return self::writeMetadata16($data, $context, $protocol);
                 }
 
+                /*
+                 * The ignited flag (input key 21) and the fuse length
+                 * (input key 22) are 0.16+ inventions: 0.14/0.15
+                 * render the creeper swell from keys 16/17/18 and the
+                 * primed TNT flash on their own. Never write them raw.
+                 * Key 39 (scale) is also 0.16+-only - the legacy key
+                 * byte masks to 5 bits and 39 & 0x1F collides with
+                 * DATA_POTION_COLOR (7).
+                 */
+                unset($data[21], $data[22], $data[39]);
+
+                /*
+                 * 0.14/0.15 per-entity synched keys (libminecraftpe
+                 * decompile; the 0.14 engine has no generic flag bits
+                 * above INVISIBLE, so state living in DATA_FLAGS bits
+                 * 20+ is invisible to these clients and must be folded
+                 * into the per-entity keys instead):
+                 *
+                 *  TamableAnimal (wolf, ocelot):
+                 *   key 17 long = owner unique id, != -1 shows the tamed
+                 *     texture (TamableAnimal::isTame)
+                 *   key 14 byte = tamable flags: bit 0 baby, bit 1
+                 *     SITTING, bit 2 ANGRY (wolf), bit 3 INTERESTED
+                 *   wolf key 20 byte = collar colour
+                 *  Sheep: key 16 byte = colour | (sheared << 4)
+                 *  Animal: key 21 byte != 0 = in love (hearts)
+                 */
+                if($context === 'wolf' or $context === 'ocelot'){
+                        $tamable = 0;
+                        if(isset($data[14])){
+                                $tamable = ((int) $data[14][1]) & 0x0f;
+                        }
+                        if(isset($data[Entity::DATA_FLAGS])){
+                                $flags14 = (int) $data[Entity::DATA_FLAGS][1];
+                                if(($flags14 >> 20) & 1){ //DATA_FLAG_SITTING
+                                        $tamable |= 1 << 1;
+                                }
+                                if($context === 'wolf' and ($flags14 >> 21) & 1){ //DATA_FLAG_ANGRY
+                                        $tamable |= 1 << 2;
+                                }
+                        }
+                        /*
+                         * ALWAYS write key 14 when the flags ride the
+                         * update, even when every fold bit comes out
+                         * zero: a flags-only partial is how sitting and
+                         * angry get CLEARED, and the legacy clients keep
+                         * their per-entity state until a key-14 byte
+                         * arrives - skipping the all-zero write left
+                         * tamed wolves stuck sitting and angry wolves
+                         * stuck angry forever on 0.14/0.15.
+                         */
+                        if(isset($data[14]) or isset($data[Entity::DATA_FLAGS])){
+                                $data[14] = [Entity::DATA_TYPE_BYTE, $tamable];
+                        }
+                        //input key 5 (DATA_OWNER_EID) is the generic wire
+                        //key; 0.14/0.15 TamableAnimal reads key 17
+                        if(isset($data[Entity::DATA_OWNER_EID])){
+                                $data[17] = [Entity::DATA_TYPE_LONG, $data[Entity::DATA_OWNER_EID][1]];
+                                unset($data[Entity::DATA_OWNER_EID]);
+                        }
+                }
+                if($context === 'wolf' and isset($data[16])){
+                        //collar colour: input key 16 -> wolf key 20
+                        $data[20] = [Entity::DATA_TYPE_BYTE, ((int) $data[16][1]) & 0x0f];
+                        unset($data[16]);
+                }
+                if($context === 'sheep' and isset($data[16])){
+                        //sheared rides key 16 bit 4, not a flag bit
+                        $sheared = 0;
+                        if(isset($data[Entity::DATA_FLAGS]) and (((int) $data[Entity::DATA_FLAGS][1]) >> 26) & 1){
+                                $sheared = 1;
+                        }
+                        $data[16] = [Entity::DATA_TYPE_BYTE, (((int) $data[16][1]) & 0x0f) | ($sheared << 4)];
+                }
+                /*
+                 * 0.14 animals read in-love from key 21. The condition
+                 * must also catch flags-only partial updates (setInLove
+                 * broadcasts just DATA_FLAGS with the INLOVE bit) -
+                 * nothing sets INLOVE on non-Ageables, so the flag bit
+                 * alone is a safe Ageable marker there.
+                 *
+                 * NOTE `&&`, not `and`: `=` binds tighter than `and`, so
+                 * the `and` version assigned the isset() itself and EVERY
+                 * entity that carries flags got key 21 = 1 - 0.14/0.15
+                 * clients showed hearts over every wolf.
+                 */
+                $loveFlag = isset($data[Entity::DATA_FLAGS]) && ((((int) $data[Entity::DATA_FLAGS][1]) >> 7) & 1);
+                if(isset($data[14]) or isset($data[Entity::DATA_FLAGS])){
+                        /*
+                         * The zero write matters as much as the one:
+                         * the love timeout (600 ticks) clears INLOVE via
+                         * a flags-only partial, and without the key-21
+                         * byte the 0.14/0.15 clients never stop the
+                         * heart particles.
+                         */
+                        $data[21] = [Entity::DATA_TYPE_BYTE, $loveFlag ? 1 : 0];
+                }
+
                 $m = "";
                 foreach($data as $bottom => $d){
                         $m .= chr(($d[0] << 5) | ($bottom & 0x1F));
@@ -647,6 +745,29 @@ class Binary{
         ];
 
         /**
+         * Entity-class-specific 0.15 keys that moved AGAIN on the 1.0 wire
+         * (CAP_ENTITY_ATTRIBUTES). 0.16 kept the 0.14-style per-entity key,
+         * so these are only applied when the receiving protocol is 1.0+.
+         *
+         * Sheep wool color: 0.14-0.16 key 16 -> 1.0+ DATA_COLOUR key 3.
+         * Without the remap every 1.0/1.1 viewer renders white sheep
+         * (the unmapped 16 falls on a minecart display key there).
+         *
+         * NOTE the wolf collar is NOT here: key 3 on the 1.0/1.1-era
+         * client tints the WHOLE wolf body, not the collar (verified on
+         * a real 1.0 client) - the hardcoded WolfRenderer still reads
+         * its collar colour from the TamableAnimal-era key 20, which is
+         * what the 0.16 table below sends.
+         *
+         * @var array<string, int[]> context => [0.15 key => 1.0+ key]
+         */
+        private static $metaKeys100Context = [
+                'sheep' => [
+                        16 => 3 //DATA_COLOR_INFO -> DATA_COLOUR
+                ]
+        ];
+
+        /**
          * 0.15 metadata keys whose meaning is entity-class specific. Keys not
          * listed here that collide across classes (for example key 16 is
          * player flags, sheep colour, villager profession and bat resting)
@@ -666,6 +787,18 @@ class Binary{
                 ],
                 'boat' => [
                         20 => 2   //DATA_WOOD_ID -> DATA_VARIANT
+                ],
+                'wolf' => [
+                        /*
+                         * Collar colour: the input vocabulary keeps it on
+                         * 16 (the 0.14-0.16 "synched data 0x10" family),
+                         * but the wolf's own slot there is the Tamable
+                         * key 20 (TamableAnimal-era Wolf::getCollarColor
+                         * reads getInt8(0x14)); the 0.16 client never
+                         * renumbered it and key 3 (DATA_COLOUR) is a
+                         * whole-body tint on these clients.
+                         */
+                        16 => 20 //DATA_COLLAR_COLOR
                 ]
         ];
 
@@ -678,8 +811,35 @@ class Binary{
                 'bat' => [
                         16 => 19 //DATA_IS_RESTING -> DATA_FLAG_RESTING
                 ],
+                'blaze' => [
+                        /*
+                         * Blaze synched key 0x10 bit 0 (the burning aura,
+                         * Blaze::setCharged) became DATA_FLAG_CHARGED
+                         * (bit 23 on 0.16/1.0, +3 to 26 on 1.1 via $flagBit).
+                         */
+                        16 => 23
+                ],
                 'creeper' => [
-                        19 => 9  //DATA_POWERED -> DATA_FLAG_POWERED
+                        19 => 9, //DATA_POWERED -> DATA_FLAG_POWERED
+                        /*
+                         * Input key 21: DATA_FLAG_IGNITED (bit 10 on
+                         * 0.16/1.0/1.1) - set while a creeper's fuse
+                         * burns; 1.0+ clients play the swelling from
+                         * this flag plus the fuse length (key 56).
+                         */
+                        21 => 10
+                ],
+                'enderman' => [
+                        /*
+                         * Input key 18 (EnderMan synched data 0x12,
+                         * _setCreepy - the screaming state):
+                         * DATA_FLAG_ANGRY - bit 21 on 0.16/1.0, shifted
+                         * to 24 on 1.1 by $flagBit.
+                         */
+                        18 => 21
+                ],
+                'tnt' => [
+                        21 => 10
                 ]
         ];
 
@@ -717,10 +877,60 @@ class Binary{
                         return $bit;
                 };
 
+                /*
+                 * DATA_SCALE (key 39 on 0.16/1.0/1.1, float): the era client
+                 * positions the model from its synched scale, and an absent
+                 * entry reads as 0 - collapsing the model's size/eye offset so
+                 * every mob renders about one block above the ground. All
+                 * reference servers (src16/src107/src115) send scale 1 on
+                 * every entity. The 0.14 legacy writer must NOT get this key:
+                 * 39 & 0x1F collides with DATA_POTION_COLOR there.
+                 */
+                if(!isset($data[39])){
+                        /*
+                         * The 1.0+ clients size the BODY of an entity from
+                         * DATA_SCALE, not from the baby flag alone: vanilla's
+                         * baby events set scale 0.5 alongside the flag, and
+                         * scale 1.0 on a flagged baby renders the baby model
+                         * at full size - an adult body under a baby head.
+                         * The 0.14-0.16 clients scale babies from the
+                         * AGEABLE key themselves, so they keep scale 1.
+                         */
+                        /*
+                         * NOT `and`: `=` binds tighter than `and`, so
+                         * `$baby = isset($data[14]) and ...` assigned the
+                         * isset() itself - EVERY Ageable (adult cows and
+                         * wolves included) came out a "baby" and 1.0+
+                         * rendered every animal at scale 0.5. Use &&.
+                         */
+                        $baby = isset($data[14]) && ((((int) $data[14][1]) & 1) !== 0); //AGEABLE baby bit
+                        $scale = ($baby and $protocol !== null and $protocol->has(ProtocolInfo::CAP_ENTITY_ATTRIBUTES)) ? 0.5 : 1.0;
+                        /*
+                         * Same story for the cave spider: on 1.0+ its model
+                         * is the SPIDER geometry scaled 0.7 (the vanilla
+                         * client entity definition runs geometry.spider
+                         * with script scale 0.7), so a plain scale 1 renders
+                         * a full-size spider. 0.14-0.16 clients hardcode the
+                         * small cave spider model and ignore the scale.
+                         */
+                        if($context === 'cavespider' and $protocol !== null and $protocol->has(ProtocolInfo::CAP_ENTITY_ATTRIBUTES)){
+                                $scale = ($scale === 1.0 ? 0.7 : $scale * 0.7);
+                        }
+                        $data[39] = [Entity::DATA_TYPE_FLOAT, $scale]; //DATA_SCALE
+                }
+
                 if(isset($data[Entity::DATA_AIR])){
                         $air = (int) $data[Entity::DATA_AIR][1];
                         if($air > 400){
                                 $air = 400;
+                        }
+                        //the 0.14 engine's full tank is 300; the 0.16/1.0/1.1
+                        //clients expect 400 (anything below shows drowning
+                        //bubbles on land mobs)
+                        if($air >= 300){
+                                $air = 400;
+                        }else{
+                                $air = (int) floor($air * 400 / 300);
                         }
                         $data[Entity::DATA_AIR] = [Entity::DATA_TYPE_SHORT, $air];
                         if($air >= 400){
@@ -730,14 +940,15 @@ class Binary{
                                 $flags |= 1 << $flagBit(30);
                         }
                         $hasFlags = true;
-                        //DATA_MAX_AIR renumbered with the rest of the keys past
-                        //40 on 1.0. Writing the 0.16 key there puts a bogus
-                        //DATA_MARK_VARIANT on every entity, and the client draws
-                        //the villager trade emerald over its head in answer.
+                        //DATA_MAX_AIR: key 44 on 0.16 and 1.0, key 43 on 1.1
+                        //(1.0's key 43 is DATA_URL_TAG - a short there is a
+                        //corrupted string tag). Writing the wrong key puts a
+                        //bogus entry on every entity and the client draws the
+                        //villager trade emerald over its head in answer.
                         if($protocol !== null and $protocol->has(ProtocolInfo::CAP_MAXAIR_43)){
-                                $data[43] = [Entity::DATA_TYPE_SHORT, 400]; //DATA_MAX_AIR on 1.0
+                                $data[43] = [Entity::DATA_TYPE_SHORT, 400]; //DATA_MAX_AIR on 1.1
                         }else{
-                                $data[44] = [Entity::DATA_TYPE_SHORT, 400]; //DATA_MAX_AIR on 0.16
+                                $data[44] = [Entity::DATA_TYPE_SHORT, 400]; //DATA_MAX_AIR on 0.16/1.0
                         }
                 }
 
@@ -752,14 +963,50 @@ class Binary{
                 $folded = [];
 
                 // First pass: collect every flag that now lives in DATA_FLAGS.
+                //Context-specific flag bits win over the generic table - the
+                //entity-class-specific meaning of a key (enderman key 24 =
+                //ANGRY) must not fall through to the generic one (key 24 =
+                //leashed).
                 foreach($data as $key => $d){
                         if($key === Entity::DATA_FLAGS){
-                                $flags |= ((int) $d[1]) & 0x3f; //low bits mean the same
+                                /*
+                                 * The input flag bits 0-32 mean the same on the
+                                 * 0.16/1.0 wire (Genisys-era constants - INLOVE
+                                 * 7, SITTING 20, ANGRY 21, TAMED 24, SHEARED
+                                 * 26, ...), so the whole range folds straight
+                                 * through. The old 0x3f mask dropped every
+                                 * state bit above INVISIBLE - tamed pets never
+                                 * sat, sheep never showed sheared, and love
+                                 * hearts never rendered on 0.16+.
+                                 *
+                                 * Bits set DIRECTLY on DATA_FLAGS must cross the
+                                 * same 1.1 shift the folded keys get ($flagBit):
+                                 * 1.1 moved bits 19-32 up by three, so writing
+                                 * the raw value put a TAMED wolf (24) on 1.1's
+                                 * ANGRY (21 base) bit.
+                                 */
+                                $direct = ((int) $d[1]) & 0x1FFFFFFFF; //bits 0-32
+                                if($meta110){
+                                        $shifted = 0;
+                                        for($bit = 0; $bit <= 32; ++$bit){
+                                                if(($direct >> $bit) & 1){
+                                                        $shifted |= 1 << $flagBit($bit);
+                                                }
+                                        }
+                                        $direct = $shifted;
+                                }
+                                $flags |= $direct;
                                 $hasFlags = true;
                         }elseif($key === 14){
                                 //Ageable DATA_AGEABLE_FLAGS (bit 0) is DATA_FLAG_BABY (bit 11)
                                 if(((int) $d[1] & 1) !== 0){
                                         $flags |= 1 << 11;
+                                }
+                                $hasFlags = true;
+                                $folded[$key] = true;
+                        }elseif(isset($ctxFlagBits[$key])){
+                                if((int) $d[1] !== 0){
+                                        $flags |= 1 << $flagBit($ctxFlagBits[$key]);
                                 }
                                 $hasFlags = true;
                                 $folded[$key] = true;
@@ -774,17 +1021,35 @@ class Binary{
                                 }
                                 $hasFlags = true;
                                 $folded[$key] = true;
-                        }elseif(isset($ctxFlagBits[$key])){
-                                if((int) $d[1] !== 0){
-                                        $flags |= 1 << $flagBit($ctxFlagBits[$key]);
-                                }
-                                $hasFlags = true;
-                                $folded[$key] = true;
                         }
                 }
 
                 $ctxKeys = ($context !== null and isset(self::$metaKeys16Context[$context])) ? self::$metaKeys16Context[$context] : [];
+                if($context !== null and isset(self::$metaKeys100Context[$context])
+                                and $protocol !== null and $protocol->has(ProtocolInfo::CAP_ENTITY_ATTRIBUTES)){
+                        /*
+                         * 1.0+ moved these keys again - they win over the
+                         * 0.16 table. The union operator, NOT array_merge:
+                         * these tables are keyed by 0.15 metadata key, and
+                         * array_merge renumbers integer keys (16 => 3
+                         * became 0 => 3, silently dropping the remap).
+                         */
+                        $ctxKeys = self::$metaKeys100Context[$context] + $ctxKeys;
+                }
                 $entries = [];
+
+                /*
+                 * 1.0+ (CAP_ENTITY_ATTRIBUTES) renumbered the metadata
+                 * keys again: the creeper swell state moved out of the
+                 * 0.16 keys (19/20/21) into DATA_FLAG_IGNITED (already
+                 * folded above from input key 21) plus the new
+                 * DATA_FUSE_LENGTH (key 56, fed from input key 22).
+                 *
+                 * NOTE: `=` binds tighter than `and` - the whole check
+                 * must be parenthesized or $fuseKey becomes just the
+                 * null comparison (always true on this path).
+                 */
+                $fuseKey = ($protocol !== null and $protocol->has(ProtocolInfo::CAP_ENTITY_ATTRIBUTES));
 
                 // Second pass: remap keys and fold the flag records away.
                 foreach($data as $key => $d){
@@ -793,6 +1058,18 @@ class Binary{
                         }
                         if($key === Entity::DATA_FLAGS){
                                 $entries[Entity::DATA_FLAGS] = [Entity::DATA_TYPE_LONG, $flags];
+                                continue;
+                        }
+
+                        if($key === 22){
+                                //input key 22: fuse length for creepers/primed TNT
+                                if($fuseKey and ($context === 'creeper' or $context === 'tnt')){
+                                        $entries[56] = [Entity::DATA_TYPE_INT, (int) $d[1]]; //DATA_FUSE_LENGTH
+                                }
+                                continue; //0.16 renders swell from its own keys
+                        }
+                        if($fuseKey and $context === 'creeper' and ($key === 16 or $key === 17 or $key === 18)){
+                                //the 0.16 swell keys do not exist on 1.0+
                                 continue;
                         }
 

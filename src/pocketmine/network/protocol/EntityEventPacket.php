@@ -47,6 +47,15 @@ class EntityEventPacket extends DataPacket{
 	const AMBIENT_SOUND = 16;
 	const RESPAWN = 17;
 
+	/*
+	 * Witch events (Witch::handleEntityEvent addr 0x0052b4f0: 0x1d
+	 * plays mob.witch.drink, 0x1e plays mob.witch.throw; the same
+	 * numbers are DRINK_POTION / THROW_POTION in every later wire -
+	 * confirmed against the modern ActorEvent enum).
+	 */
+	const DRINK_POTION = 29;
+	const THROW_POTION = 30;
+
 	//TODO add new events
 
 	public $eid;

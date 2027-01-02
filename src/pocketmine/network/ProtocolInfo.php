@@ -333,6 +333,16 @@ final class ProtocolInfo{
         const CAP_SERVER_SWING = 0b100000000000000000000000000000000000000000000000;
 
         /**
+         * MoveEntityPacket carries the FEET position for this client.
+         * Through 0.16 the wire convention was "y = feet + eyeHeight"
+         * (a 0.10-era offset); the 1.0+ client no longer honors it for
+         * non-player actors and renders every mob one block above the
+         * ground, so 1.0/1.1 get plain feet. MovePlayerPacket keeps the
+         * eye position on every protocol.
+         */
+        const CAP_MOVE_FEET = 0b1000000000000000000000000000000000000000000000000;
+
+        /**
          * 1.0 and 1.1 LevelSoundEvent carries extraData where 0.16 carried
          * volume, and their sound enum is the 1.0 numbering (1.1 adds entries).
          */

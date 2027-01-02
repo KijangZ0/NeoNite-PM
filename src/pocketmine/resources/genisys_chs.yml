@@ -2,8 +2,17 @@
 
 #配置文件版本
 config:
- version: 21
+ version: 22
  
+mobs:
+ #是否启用 MCPE 0.14.3 版本的怪物AI系统（目标系统位于
+ #src/pocketmine/entity/goals 文件夹中）
+ ai: true
+ #是否启用 MCPE 0.14.3 的自然怪物生成系统（MobFactory：
+ #夜间在玩家周围生成怪物 + 新生成区块上生成动物群）
+ #怪物生成仍需要难度大于 0
+ natural-spawning: true
+
 level:
  #设置是否变换天气
  weather: true

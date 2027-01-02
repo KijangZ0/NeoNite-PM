@@ -42,6 +42,15 @@ class MovePlayerPacket extends DataPacket{
         public $yaw;
         public $bodyYaw;
         public $pitch;
+
+        /**
+         * Transient: the eye height that was added to y. MovePlayerPacket
+         * itself always carries the eye position, but the MoveEntityPacket
+         * conversion for 1.0+ viewers needs the feet position.
+         *
+         * @var float
+         */
+        public $eyeOffset = 0.0;
         public $mode = self::MODE_NORMAL;
         public $onGround;
 

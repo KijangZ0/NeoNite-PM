@@ -235,7 +235,7 @@ class EnchantInventory extends TemporaryInventory{
 						$this->setItem(0, $result);
 						$lapis->setCount($lapis->getCount() - $i - 1);
 						$this->setItem(1, $lapis);
-						$who->takeXpLevel($i + 1);
+						$who->takeXpLevel((int) ceil($cost)); //charge the displayed level cost, not the option index
 						break;
 					}
 				}

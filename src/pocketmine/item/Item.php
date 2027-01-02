@@ -171,6 +171,8 @@ class Item implements ItemIds{
 			self::$list[self::WOODEN_HOE] = WoodenHoe::class;
 			self::$list[self::FLINT_STEEL] = FlintSteel::class;
 			self::$list[self::SHEARS] = Shears::class;
+			self::$list[self::FILLED_MAP] = FilledMap::class;
+			self::$list[self::EMPTY_MAP] = EmptyMap::class;
 			self::$list[self::BOW] = Bow::class;
 
 			self::$list[self::RAW_FISH] = Fish::class;
@@ -642,24 +644,27 @@ class Item implements ItemIds{
 
 	public function getRepairCost() : int{
 		if(!$this->hasCompoundTag()){
-			return 1;
+			return 0;
 		}
 
 		$tag = $this->getNamedTag();
-		if(isset($tag->display)){
+		if(isset($tag->RepairCost)){
 			$tag = $tag->RepairCost;
 			if($tag instanceof IntTag){
 				return $tag->getValue();
 			}
 		}
 
-		return 1;
+		return 0;
 	}
 
 
 	public function setRepairCost(int $cost){
-		if($cost === 1){
+		if($cost <= 1){
 			$this->clearRepairCost();
+			if($cost <= 0){
+				return $this;
+			}
 		}
 
 		if(!($hadCompoundTag = $this->hasCompoundTag())){

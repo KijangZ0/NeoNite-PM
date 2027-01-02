@@ -23,13 +23,84 @@ namespace pocketmine\entity;
 
 use pocketmine\network\protocol\AddEntityPacket;
 use pocketmine\Player;
+use pocketmine\entity\goals\AvoidMobTypeGoal;
+use pocketmine\entity\goals\BegGoal;
+use pocketmine\entity\goals\BreedGoal;
+use pocketmine\entity\goals\BreakDoorGoal;
+use pocketmine\entity\goals\DefendVillageTargetGoal;
+use pocketmine\entity\goals\EatBlockGoal;
+use pocketmine\entity\goals\EndermanLeaveBlockGoal;
+use pocketmine\entity\goals\EndermanLookForPlayerGoal;
+use pocketmine\entity\goals\EndermanTakeBlockGoal;
+use pocketmine\entity\goals\FleeSunGoal;
+use pocketmine\entity\goals\FloatGoal;
+use pocketmine\entity\goals\FollowOwnerGoal;
+use pocketmine\entity\goals\FollowParentGoal;
+use pocketmine\entity\goals\HarvestFarmBlockGoal;
+use pocketmine\entity\goals\HurtByTargetGoal;
+use pocketmine\entity\goals\InteractGoal;
+use pocketmine\entity\goals\LeapAtTargetGoal;
+use pocketmine\entity\goals\LookAtPlayerGoal;
+use pocketmine\entity\goals\MakeLoveGoal;
+use pocketmine\entity\goals\MeleeAttackGoal;
+use pocketmine\entity\goals\MountPathingGoal;
+use pocketmine\entity\goals\MoveIndoorsGoal;
+use pocketmine\entity\goals\MoveTowardsRestrictionGoal;
+use pocketmine\entity\goals\MoveTowardsTargetGoal;
+use pocketmine\entity\goals\MoveThroughVillageGoal;
+use pocketmine\entity\goals\NearestAttackableTargetGoal;
+use pocketmine\entity\goals\OcelotAttackGoal;
+use pocketmine\entity\goals\OcelotSitOnBlockGoal;
+use pocketmine\entity\goals\OfferFlowerGoal;
+use pocketmine\entity\goals\OpenDoorGoal;
+use pocketmine\entity\goals\OwnerHurtByTargetGoal;
+use pocketmine\entity\goals\OwnerHurtTargetGoal;
+use pocketmine\entity\goals\PanicGoal;
+use pocketmine\entity\goals\PigZombieAngerTargetGoal;
+use pocketmine\entity\goals\PigZombieHurtByOtherGoal;
+use pocketmine\entity\goals\PlayGoal;
+use pocketmine\entity\goals\RabbitPanicGoal;
+use pocketmine\entity\goals\RaidGardenGoal;
+use pocketmine\entity\goals\RandomLookAroundGoal;
+use pocketmine\entity\goals\RandomStrollGoal;
+use pocketmine\entity\goals\RangedAttackGoal;
+use pocketmine\entity\goals\RestrictOpenDoorGoal;
+use pocketmine\entity\goals\RestrictSunGoal;
+use pocketmine\entity\goals\SilverfishMergeWithStoneGoal;
+use pocketmine\entity\goals\SilverfishWakeUpFriendsGoal;
+use pocketmine\entity\goals\SitGoal;
+use pocketmine\entity\goals\SlimeAttackGoal;
+use pocketmine\entity\goals\SlimeFloatGoal;
+use pocketmine\entity\goals\SlimeKeepOnJumpingGoal;
+use pocketmine\entity\goals\SlimeRandomDirectionGoal;
+use pocketmine\entity\goals\SpiderAttackGoal;
+use pocketmine\entity\goals\SpiderTargetGoal;
+use pocketmine\entity\goals\SquidDiveGoal;
+use pocketmine\entity\goals\SquidFleeGoal;
+use pocketmine\entity\goals\SquidIdleGoal;
+use pocketmine\entity\goals\SquidMoveAwayFromGroundGoal;
+use pocketmine\entity\goals\SquidOutOfWaterGoal;
+use pocketmine\entity\goals\SwellGoal;
+use pocketmine\entity\goals\TemptGoal;
 
 class SnowGolem extends Animal{
+	protected function registerGoals(\pocketmine\entity\goals\GoalSelector $goals, \pocketmine\entity\goals\GoalSelector $targets){
+		/*
+		 * SnowGolem ctor (Ghidra): RangedAttackGoal(mob, 1.25f, 20, 10.0f)
+		 * uses the 4-argument overload (fixed interval, no min/max
+		 * pair) - the 5th arg of our port maps it with min = max = 20.
+		 */
+		$goals->addGoal(1, new RangedAttackGoal($this, 1.25, 20, 20, 10.0));
+		$goals->addGoal(2, new RandomStrollGoal($this, 1.0, 10, 7));
+		$goals->addGoal(3, new LookAtPlayerGoal($this, 6.0, 0.02));
+		$goals->addGoal(4, new RandomLookAroundGoal($this));
+	}
+
 	const NETWORK_ID = 21;
 
-	public $width = 0.3;
+	public $width = 0.7;
 	public $length = 0.9;
-	public $height = 1.8;
+	public $height = 1.9;
 	
 	public function initEntity(){
 		$this->setMaxHealth(4);

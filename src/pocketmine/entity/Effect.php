@@ -311,24 +311,29 @@ class Effect{
 
 			$entity->dataPacket($pk);
 
-			if($this->id === Effect::SPEED){
-				$attr = $entity->getAttributeMap()->getAttribute(Attribute::MOVEMENT_SPEED);
-				if($modify and $oldEffect !== null){
-					$speed = $attr->getValue() / (1 + 0.2 * ($oldEffect->getAmplifier() + 1));
-				}else{
-					$speed = $attr->getValue();
+			$map = $entity->getAttributeMap();
+			if($this->id === Effect::SPEED and $map !== null){
+				$attr = $map->getAttribute(Attribute::MOVEMENT_SPEED);
+				if($attr !== null){
+					if($modify and $oldEffect !== null){
+						$speed = $attr->getValue() / (1 + 0.2 * ($oldEffect->getAmplifier() + 1));
+					}else{
+						$speed = $attr->getValue();
+					}
+					$speed *= (1 + 0.2 * ($this->amplifier + 1));
+					$attr->setValue($speed);
 				}
-				$speed *= (1 + 0.2 * ($this->amplifier + 1));
-				$attr->setValue($speed);
-			}elseif($this->id === Effect::SLOWNESS){
-				$attr = $entity->getAttributeMap()->getAttribute(Attribute::MOVEMENT_SPEED);
-				if($modify and $oldEffect !== null){
-					$speed = $attr->getValue() / (1 - 0.15 * ($oldEffect->getAmplifier() + 1));
-				}else{
-					$speed = $attr->getValue();
+			}elseif($this->id === Effect::SLOWNESS and $map !== null){
+				$attr = $map->getAttribute(Attribute::MOVEMENT_SPEED);
+				if($attr !== null){
+					if($modify and $oldEffect !== null){
+						$speed = $attr->getValue() / (1 - 0.15 * ($oldEffect->getAmplifier() + 1));
+					}else{
+						$speed = $attr->getValue();
+					}
+					$speed *= (1 - (0.15 * $this->amplifier + 1));
+					$attr->setValue($speed);
 				}
-				$speed *= (1 - (0.15 * $this->amplifier + 1));
-				$attr->setValue($speed);
 			}
 		}
 
@@ -347,12 +352,17 @@ class Effect{
 
 			$entity->dataPacket($pk);
 
-			if($this->id === Effect::SPEED){
-				$attr = $entity->getAttributeMap()->getAttribute(Attribute::MOVEMENT_SPEED);
-				$attr->setValue($attr->getValue() / (1 + 0.2 * ($this->amplifier + 1)));
-			}elseif($this->id === Effect::SLOWNESS){
-				$attr = $entity->getAttributeMap()->getAttribute(Attribute::MOVEMENT_SPEED);
-				$attr->setValue($attr->getValue() / (1 - 0.15 * ($this->amplifier + 1)));
+			$map = $entity->getAttributeMap();
+			if($this->id === Effect::SPEED and $map !== null){
+				$attr = $map->getAttribute(Attribute::MOVEMENT_SPEED);
+				if($attr !== null){
+					$attr->setValue($attr->getValue() / (1 + 0.2 * ($this->amplifier + 1)));
+				}
+			}elseif($this->id === Effect::SLOWNESS and $map !== null){
+				$attr = $map->getAttribute(Attribute::MOVEMENT_SPEED);
+				if($attr !== null){
+					$attr->setValue($attr->getValue() / (1 - 0.15 * ($this->amplifier + 1)));
+				}
 			}
 		}
 

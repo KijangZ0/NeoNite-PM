@@ -173,6 +173,16 @@ class Level implements ChunkManager, Metadatable{
         /** @var DataPacket[] */
         private $chunkCache = [];
 
+        /**
+         * @var int[] chunkHash => change counter, bumped on every block
+         * mutation.  Used to detect async chunk-send snapshots that went
+         * stale while their request was in flight.
+         */
+        private $chunkChangeCounters = [];
+
+        /** @var int[] chunkHash => change counter recorded when the in-flight async chunk request snapshotted the chunk */
+        private $chunkSendSnapshots = [];
+
         private $cacheChunks = false;
 
         private $sendTimeTicker = 0;
@@ -243,6 +253,9 @@ class Level implements ChunkManager, Metadatable{
         private $blockStates;
 
         public $sleepTicks = 0;
+
+        /** @var \pocketmine\entity\MobFactory|null */
+        private $mobFactory = null;
 
         private $chunkTickRadius;
         private $chunkTickList = [];
@@ -460,6 +473,18 @@ class Level implements ChunkManager, Metadatable{
                 $generator = $this->generator;
                 $this->generatorInstance = new $generator($this->provider->getGeneratorOptions());
                 $this->generatorInstance->init($this, new Random($this->getSeed()));
+
+                /*
+                 * Vanilla 0.14.3 computes the spawn with BiomeSource::getSpawnPosition
+                 * when a new world is created (LevelData ctor). PocketMine stores the
+                 * default (128, 128, 128) instead; adopt the generator's spawn only
+                 * while the level still carries that fresh default so user-set spawns
+                 * survive restarts.
+                 */
+                $spawn = $this->provider->getSpawn();
+                if($spawn->getX() === 128.5 and $spawn->getY() === 128.0 and $spawn->getZ() === 128.5){
+                        $this->provider->setSpawn($this->generatorInstance->getSpawn());
+                }
 
                 $this->registerGenerator();
         }
@@ -825,10 +850,32 @@ class Level implements ChunkManager, Metadatable{
 
                 //Do block updates
                 $this->timings->doTickPending->startTiming();
-                if($this->updateQueue->count() > 0 and $this->updateQueue->current()["priority"] <= $currentTick){
-                        $block = $this->getBlock($this->updateQueue->extract()["data"]);
-                        unset($this->updateQueueIndex[Level::blockHash($block->x, $block->y, $block->z)]);
-                        $block->onUpdate(self::BLOCK_UPDATE_SCHEDULED);
+                /*
+                 * Scheduled-block-update batch - the old PMMP engine popped
+                 * at most ONE entry per tick, which made liquid flow/drain (and
+                 * every other scheduled block) crawl once more than a handful
+                 * of blocks were queued - a 500-block water drain took 25+
+                 * seconds of wall time.  The vanilla 0.14 BlockTickingQueue
+                 * processes the whole due queue every tick; we batch with a
+                 * high budget so one giant update storm can not stall the
+                 * server, and leftovers (oldest priority first) simply
+                 * continue on the next tick.
+                 */
+                $processed = 0;
+                while($this->updateQueue->count() > 0 and $this->updateQueue->current()["priority"] <= $currentTick and $processed < 2048){
+                        $node = $this->updateQueue->extract();
+                        $pos = $node["data"];
+                        $index = Level::blockHash($pos->x, $pos->y, $pos->z);
+                        if(!isset($this->updateQueueIndex[$index]) or $this->updateQueueIndex[$index] !== $node["priority"]){
+                                continue;   /* stale duplicate entry, a newer schedule superseded it */
+                        }
+                        unset($this->updateQueueIndex[$index]);
+
+                        $block = $this->getBlock($pos);
+                        if($block->y >= 0 and $block->y < 128){
+                                $block->onUpdate(self::BLOCK_UPDATE_SCHEDULED);
+                        }
+                        ++$processed;
                 }
                 $this->timings->doTickPending->stopTiming();
 
@@ -964,7 +1011,7 @@ class Level implements ChunkManager, Metadatable{
                                                         $mp = new MoveEntityPacket();
                                                         $mp->eid = $pk->eid;
                                                         $mp->x = $pk->x;
-                                                        $mp->y = $pk->y;
+                                                        $mp->y = $pk->y - $pk->eyeOffset; //MoveEntity carries feet for these viewers
                                                         $mp->z = $pk->z;
                                                         $mp->yaw = $pk->bodyYaw;
                                                         $mp->headYaw = $pk->yaw;
@@ -981,6 +1028,21 @@ class Level implements ChunkManager, Metadatable{
                 }
 
                 $this->chunkPackets = [];
+
+                /*
+                 * MCPE 0.14.3 natural mob spawning (MobFactory::tick) -
+                 * night-time monster rings around each player plus the
+                 * nightly-mob daylight purge. Runs every 10th tick per
+                 * level to keep the PHP cost bounded.
+                 */
+                if($this->server->mobsSpawningEnabled and ($currentTick % 10) === 0 and count($this->players) > 0){
+                        if($this->mobFactory === null){
+                                $this->mobFactory = new \pocketmine\entity\MobFactory($this);
+                        }
+                        foreach($this->players as $player){
+                                $this->mobFactory->tick($player);
+                        }
+                }
 
                 $this->timings->doTick->stopTiming();
         }
@@ -1281,11 +1343,24 @@ class Level implements ChunkManager, Metadatable{
          * @param int     $delay
          */
         public function scheduleUpdate(Vector3 $pos, int $delay){
-                if(isset($this->updateQueueIndex[$index = Level::blockHash($pos->x, $pos->y, $pos->z)]) and $this->updateQueueIndex[$index] <= $delay){
+                $index = Level::blockHash($pos->x, $pos->y, $pos->z);
+                $dueTick = (int) $delay + $this->server->getTick();
+
+                /*
+                 * The index stores the ABSOLUTE due tick of the queue entry
+                 * for this position.  An already-pending update scheduled at
+                 * (or before) the new due tick supersedes the request; when a
+                 * newer, EARLIER due tick replaces it, the superseded queue
+                 * entry stays behind as a stale duplicate and is skipped by
+                 * the doTick batch (its priority no longer matches the
+                 * index) instead of ticking the block twice.
+                 */
+                if(isset($this->updateQueueIndex[$index]) and $this->updateQueueIndex[$index] <= $dueTick){
                         return;
                 }
-                $this->updateQueueIndex[$index] = $delay;
-                $this->updateQueue->insert(new Vector3((int) $pos->x, (int) $pos->y, (int) $pos->z), (int) $delay + $this->server->getTick());
+
+                $this->updateQueueIndex[$index] = $dueTick;
+                $this->updateQueue->insert(new Vector3((int) $pos->x, (int) $pos->y, (int) $pos->z), $dueTick);
         }
 
         /**
@@ -1463,14 +1538,30 @@ class Level implements ChunkManager, Metadatable{
                 $chunk = $this->getChunk($pos->x >> 4, $pos->z >> 4, false);
                 $level = 0;
                 if($chunk !== null){
-                        $level = $chunk->getBlockSkyLight($pos->x & 0x0f, $pos->y & 0x7f, $pos->z & 0x0f);
-                        //TODO: decrease light level by time of day
-                        if($level < 15){
-                                $level = max($chunk->getBlockLight($pos->x & 0x0f, $pos->y & 0x7f, $pos->z & 0x0f));
+                        $sky = $chunk->getBlockSkyLight($pos->x & 0x0f, $pos->y & 0x7f, $pos->z & 0x0f) - $this->getSkyDarken();
+                        $level = $sky;
+                        if($sky < 15){
+                                $level = max($sky, $chunk->getBlockLight($pos->x & 0x0f, $pos->y & 0x7f, $pos->z & 0x0f));
                         }
                 }
 
                 return $level;
+        }
+
+        /**
+         * Dimension::getOldSkyDarken (0.14.3): how many sky-light levels
+         * the current time of day subtracts (0 at noon, 11 at midnight).
+         * The same formula lives in MobFactory::getSkyDarken (used
+         * statically by the spawning code and the sunburn rule); this
+         * instance form backs getFullLight and the mob brightness checks.
+         *
+         * @return int 0..11
+         */
+        public function getSkyDarken() : int{
+                $t = ($this->time % 24000) / 24000 - 0.25;
+                $f = 0.5 - 2 * cos($t * 2 * M_PI);
+                $f = max(0.0, min(1.0, $f));
+                return (int) ($f * 11);
         }
 
         /**
@@ -1642,6 +1733,7 @@ class Level implements ChunkManager, Metadatable{
                         unset($this->blockCache[Level::blockHash($pos->x, $pos->y, $pos->z)]);
 
                         $index = Level::chunkHash($pos->x >> 4, $pos->z >> 4);
+                        $this->chunkChangeCounters[$index] = ($this->chunkChangeCounters[$index] ?? 0) + 1;
 
                         if($direct === true){
                                 $this->sendBlocks($this->getChunkPlayers($pos->x >> 4, $pos->z >> 4), [$block], UpdateBlockPacket::FLAG_ALL_PRIORITY);
@@ -2283,7 +2375,9 @@ class Level implements ChunkManager, Metadatable{
                 unset($this->blockCache[Level::blockHash($x, $y, $z)]);
                 $this->getChunk($x >> 4, $z >> 4, true)->setBlockId($x & 0x0f, $y & 0x7f, $z & 0x0f, $id & 0xff);
 
-                if(!isset($this->changedBlocks[$index = Level::chunkHash($x >> 4, $z >> 4)])){
+                $index = Level::chunkHash($x >> 4, $z >> 4);
+                $this->chunkChangeCounters[$index] = ($this->chunkChangeCounters[$index] ?? 0) + 1;
+                if(!isset($this->changedBlocks[$index])){
                         $this->changedBlocks[$index] = [];
                 }
                 $this->changedBlocks[$index][Level::blockHash($x, $y, $z)] = $v = new Vector3($x, $y, $z);
@@ -2345,7 +2439,9 @@ class Level implements ChunkManager, Metadatable{
                 unset($this->blockCache[Level::blockHash($x, $y, $z)]);
                 $this->getChunk($x >> 4, $z >> 4, true)->setBlockData($x & 0x0f, $y & 0x7f, $z & 0x0f, $data & 0x0f);
 
-                if(!isset($this->changedBlocks[$index = Level::chunkHash($x >> 4, $z >> 4)])){
+                $index = Level::chunkHash($x >> 4, $z >> 4);
+                $this->chunkChangeCounters[$index] = ($this->chunkChangeCounters[$index] ?? 0) + 1;
+                if(!isset($this->changedBlocks[$index])){
                         $this->changedBlocks[$index] = [];
                 }
                 $this->changedBlocks[$index][Level::blockHash($x, $y, $z)] = $v = new Vector3($x, $y, $z);
@@ -2364,7 +2460,17 @@ class Level implements ChunkManager, Metadatable{
          * @return int 0-15
          */
         public function getBlockSkyLightAt(int $x, int $y, int $z) : int{
-                return $this->getChunk($x >> 4, $z >> 4, true)->getBlockSkyLight($x & 0x0f, $y & 0x7f, $z & 0x0f);
+                /*
+                 * A light read must never materialize a chunk (the old
+                 * getChunk(..., true) made fleeing/panicking mobs grow the
+                 * loaded world chunk by chunk as their wander targets were
+                 * scored). Unloaded means unknown - treat it as no light.
+                 */
+                $chunk = $this->getChunk($x >> 4, $z >> 4, false);
+                if($chunk === null){
+                        return 0;
+                }
+                return $chunk->getBlockSkyLight($x & 0x0f, $y & 0x7f, $z & 0x0f);
         }
 
         /**
@@ -2389,7 +2495,11 @@ class Level implements ChunkManager, Metadatable{
          * @return int 0-15
          */
         public function getBlockLightAt(int $x, int $y, int $z) : int{
-                return $this->getChunk($x >> 4, $z >> 4, true)->getBlockLight($x & 0x0f, $y & 0x7f, $z & 0x0f);
+                $chunk = $this->getChunk($x >> 4, $z >> 4, false);
+                if($chunk === null){
+                        return 0;
+                }
+                return $chunk->getBlockLight($x & 0x0f, $y & 0x7f, $z & 0x0f);
         }
 
         /**
@@ -2508,6 +2618,18 @@ class Level implements ChunkManager, Metadatable{
                                 foreach($this->getChunkLoaders($x, $z) as $loader){
                                         $loader->onChunkPopulated($chunk);
                                 }
+
+                                /*
+                                 * MCPE 0.14.3 MobFactory::postProcessSpawnMobs -
+                                 * initial animal herds when a chunk is populated
+                                 * (the biome's animal/water spawn list).
+                                 */
+                                if($this->server->mobsSpawningEnabled){
+                                        if($this->mobFactory === null){
+                                                $this->mobFactory = new \pocketmine\entity\MobFactory($this);
+                                        }
+                                        $this->mobFactory->postProcessSpawnMobs($this, $x, $z);
+                                }
                         }
                 }elseif(isset($this->chunkGenerationQueue[$index]) or isset($this->chunkPopulationLock[$index])){
                         unset($this->chunkGenerationQueue[$index]);
@@ -2557,6 +2679,7 @@ class Level implements ChunkManager, Metadatable{
                 }
 
                 unset($this->chunkCache[$index]);
+                $this->chunkChangeCounters[$index] = ($this->chunkChangeCounters[$index] ?? 0) + 1;
                 $chunk->setChanged();
 
                 if(!$this->isChunkInUse($chunkX, $chunkZ)){
@@ -2581,6 +2704,13 @@ class Level implements ChunkManager, Metadatable{
         public function sendLighting(int $x, int $y, int $z, Player $p){
                 $pk = new AddEntityPacket();
                 $pk->type = Lightning::NETWORK_ID;
+                /*
+                 * The random eid is a FAKE id on purpose (pure visual
+                 * bolt, no entity behind it) - it never resolves through
+                 * Player::dataPacket's eye-offset hook, so the packet
+                 * keeps its declared eyeOffset default of 0.0 and the
+                 * bolt anchors at the y the caller passed.
+                 */
                 $pk->eid = mt_rand(10000000, 100000000);
                 $pk->x = $x;
                 $pk->y = $y;
@@ -2775,6 +2905,13 @@ class Level implements ChunkManager, Metadatable{
                                         continue;
                                 }
                                 $this->timings->syncChunkSendPrepareTimer->startTiming();
+                                /*
+                                 * The task snapshot is taken synchronously here;
+                                 * remember which chunk version it represents so
+                                 * chunkRequestCallback can detect a block change
+                                 * that happened while the request was in flight.
+                                 */
+                                $this->chunkSendSnapshots[$index] = $this->chunkChangeCounters[$index] ?? 0;
                                 $task = $this->provider->requestChunkTask($x, $z);
                                 if($task !== null){
                                         $this->server->getScheduler()->scheduleAsyncTask($task);
@@ -2790,6 +2927,39 @@ class Level implements ChunkManager, Metadatable{
                 $this->timings->syncChunkSendTimer->startTiming();
 
                 $index = Level::chunkHash($x, $z);
+
+                if(($this->chunkChangeCounters[$index] ?? 0) !== ($this->chunkSendSnapshots[$index] ?? null)){
+                        /*
+                         * A block in this chunk changed while the async request
+                         * was compressing its snapshot.  The players already got
+                         * the UpdateBlockPacket for the change; sending this
+                         * stale batch afterwards would make their freshly placed
+                         * (or broken) blocks vanish.  Drop the payload and
+                         * re-request so a snapshot including the change is sent.
+                         */
+                        if(isset($this->chunkSendTasks[$index])){
+                                $chunk = $this->getChunk($x, $z, false);
+                                $retry = [];
+                                foreach($this->chunkSendQueue[$index] as $player){
+                                        /** @var Player $player */
+                                        if($player->isConnected() and isset($player->usedChunks[$index])){
+                                                $retry[] = $player;
+                                        }
+                                }
+                                //clear BEFORE re-queueing, or the re-request lands in the entry being dropped
+                                unset($this->chunkSendQueue[$index]);
+                                unset($this->chunkSendTasks[$index]);
+                                foreach($retry as $player){
+                                        if($chunk !== null){
+                                                $player->onChunkChanged($chunk);
+                                        }
+                                        $this->requestChunk($x, $z, $player);
+                                }
+                        }
+                        unset($this->chunkSendSnapshots[$index]);
+                        $this->timings->syncChunkSendTimer->stopTiming();
+                        return;
+                }
 
                 if(!isset($this->chunkCache[$index]) and $this->cacheChunks and $this->server->getMemoryManager()->canUseChunkCache()){
                         // Only the raw payload is cached; the compressed batch is
@@ -2810,6 +2980,7 @@ class Level implements ChunkManager, Metadatable{
                         unset($this->chunkSendQueue[$index]);
                         unset($this->chunkSendTasks[$index]);
                 }
+                unset($this->chunkSendSnapshots[$index]);
                 $this->timings->syncChunkSendTimer->stopTiming();
         }
 
@@ -3308,7 +3479,7 @@ class Level implements ChunkManager, Metadatable{
                 $this->motionToSend[$index][$entityId] = [$entityId, $x, $y, $z];
         }
 
-        public function addEntityMovement(int $chunkX, int $chunkZ, int $entityId, float $x, float $y, float $z, float $yaw, float $pitch, $headYaw = null){
+        public function addEntityMovement(int $chunkX, int $chunkZ, int $entityId, float $x, float $y, float $z, float $yaw, float $pitch, $headYaw = null, float $eyeHeight = 0.0){
                 if(!isset($this->moveToSend[$index = Level::chunkHash($chunkX, $chunkZ)])){
                         $this->moveToSend[$index] = [];
                 }
@@ -3321,10 +3492,11 @@ class Level implements ChunkManager, Metadatable{
                 $pk->yaw = $yaw;
                 $pk->headYaw = $headYaw === null ? $yaw : $headYaw;
                 $pk->pitch = $pitch;
+                $pk->eyeOffset = $eyeHeight;
                 $this->moveToSend[$index][$entityId] = $pk;
         }
 
-        public function addPlayerMovement($chunkX, $chunkZ, $entityId, $x, $y, $z, $yaw, $pitch, $onGround, $headYaw = null){
+        public function addPlayerMovement($chunkX, $chunkZ, $entityId, $x, $y, $z, $yaw, $pitch, $onGround, $headYaw = null, $eyeHeight = 0.0){
                 if(!isset($this->moveToSend[$index = Level::chunkHash($chunkX, $chunkZ)])){
                         $this->moveToSend[$index] = [];
                 }
@@ -3339,6 +3511,7 @@ class Level implements ChunkManager, Metadatable{
                 $pk->pitch = $pitch;
                 $pk->onGround = $onGround;
                 $pk->mode = MovePlayerPacket::MODE_NORMAL;
+                $pk->eyeOffset = $eyeHeight;
                 $this->moveToSend[$index][$entityId] = $pk;
         }
 }

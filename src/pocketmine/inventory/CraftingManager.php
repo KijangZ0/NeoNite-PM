@@ -413,6 +413,15 @@ class CraftingManager{
 				"GRG",
 				" G "
 			))->setIngredient("G", Item::get(Item::GOLD_INGOT, 0, 4))->setIngredient("R", Item::get(Item::REDSTONE_DUST, 0, 1)));
+			//vanilla 0.14.3 Recipes::_addMapRecipes(): a full 3x3 of paper
+			//makes an empty map; the client-side result carries aux value 1
+			//(ItemInstance(mEmptyMap, 1, 1) in the 0.14.3 binary), which the
+			//survival crafting validation compares by deepEquals
+			$this->registerRecipe((new BigShapedRecipe(Item::get(Item::EMPTY_MAP, 1, 1),
+				"PPP",
+				"PPP",
+				"PPP"
+			))->setIngredient("P", Item::get(Item::PAPER, 0, 9)));
 			$this->registerRecipe((new BigShapedRecipe(Item::get(Item::COMPASS, 0, 1),
 				" I ",
 				"IRI",

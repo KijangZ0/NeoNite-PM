@@ -30,19 +30,121 @@ use pocketmine\network\protocol\AddEntityPacket;
 use pocketmine\Player;
 use pocketmine\math\Vector3;
 use pocketmine\event\entity\EntityDamageEvent;
+use pocketmine\entity\goals\AvoidMobTypeGoal;
+use pocketmine\entity\goals\BegGoal;
+use pocketmine\entity\goals\BreedGoal;
+use pocketmine\entity\goals\BreakDoorGoal;
+use pocketmine\entity\goals\DefendVillageTargetGoal;
+use pocketmine\entity\goals\EatBlockGoal;
+use pocketmine\entity\goals\EndermanLeaveBlockGoal;
+use pocketmine\entity\goals\EndermanLookForPlayerGoal;
+use pocketmine\entity\goals\EndermanTakeBlockGoal;
+use pocketmine\entity\goals\FleeSunGoal;
+use pocketmine\entity\goals\FloatGoal;
+use pocketmine\entity\goals\FollowOwnerGoal;
+use pocketmine\entity\goals\FollowParentGoal;
+use pocketmine\entity\goals\HarvestFarmBlockGoal;
+use pocketmine\entity\goals\HurtByTargetGoal;
+use pocketmine\entity\goals\InteractGoal;
+use pocketmine\entity\goals\LeapAtTargetGoal;
+use pocketmine\entity\goals\LookAtPlayerGoal;
+use pocketmine\entity\goals\MakeLoveGoal;
+use pocketmine\entity\goals\MeleeAttackGoal;
+use pocketmine\entity\goals\MountPathingGoal;
+use pocketmine\entity\goals\MoveIndoorsGoal;
+use pocketmine\entity\goals\MoveTowardsRestrictionGoal;
+use pocketmine\entity\goals\MoveTowardsTargetGoal;
+use pocketmine\entity\goals\MoveThroughVillageGoal;
+use pocketmine\entity\goals\NearestAttackableTargetGoal;
+use pocketmine\entity\goals\OcelotAttackGoal;
+use pocketmine\entity\goals\OcelotSitOnBlockGoal;
+use pocketmine\entity\goals\OfferFlowerGoal;
+use pocketmine\entity\goals\OpenDoorGoal;
+use pocketmine\entity\goals\OwnerHurtByTargetGoal;
+use pocketmine\entity\goals\OwnerHurtTargetGoal;
+use pocketmine\entity\goals\PanicGoal;
+use pocketmine\entity\goals\PigZombieAngerTargetGoal;
+use pocketmine\entity\goals\PigZombieHurtByOtherGoal;
+use pocketmine\entity\goals\PlayGoal;
+use pocketmine\entity\goals\RabbitPanicGoal;
+use pocketmine\entity\goals\RaidGardenGoal;
+use pocketmine\entity\goals\RandomLookAroundGoal;
+use pocketmine\entity\goals\RandomStrollGoal;
+use pocketmine\entity\goals\RangedAttackGoal;
+use pocketmine\entity\goals\RestrictOpenDoorGoal;
+use pocketmine\entity\goals\RestrictSunGoal;
+use pocketmine\entity\goals\SilverfishMergeWithStoneGoal;
+use pocketmine\entity\goals\SilverfishWakeUpFriendsGoal;
+use pocketmine\entity\goals\SitGoal;
+use pocketmine\entity\goals\SlimeAttackGoal;
+use pocketmine\entity\goals\SlimeFloatGoal;
+use pocketmine\entity\goals\SlimeKeepOnJumpingGoal;
+use pocketmine\entity\goals\SlimeRandomDirectionGoal;
+use pocketmine\entity\goals\SpiderAttackGoal;
+use pocketmine\entity\goals\SpiderTargetGoal;
+use pocketmine\entity\goals\SquidDiveGoal;
+use pocketmine\entity\goals\SquidFleeGoal;
+use pocketmine\entity\goals\SquidIdleGoal;
+use pocketmine\entity\goals\SquidMoveAwayFromGroundGoal;
+use pocketmine\entity\goals\SquidOutOfWaterGoal;
+use pocketmine\entity\goals\SwellGoal;
+use pocketmine\entity\goals\TemptGoal;
 
 class Zombie extends Monster{
+	/** Mob +0x1ad: adult zombies / normal skeletons burn in daylight */
+	public $sunburns = true;
+	protected function registerGoals(\pocketmine\entity\goals\GoalSelector $goals, \pocketmine\entity\goals\GoalSelector $targets){
+		// Zombie ctor addr 0x00541650
+		$goals->addGoal(0, new FloatGoal($this));
+		$goals->addGoal(1, new BreakDoorGoal($this));
+		$goals->addGoal(2, new MountPathingGoal($this, 1.25, false, true));
+		$goals->addGoal(3, new MeleeAttackGoal($this, 1.0, false, Player::class));
+		$goals->addGoal(4, new MoveTowardsRestrictionGoal($this, 1.0));
+		$goals->addGoal(6, new RandomStrollGoal($this, 1.0, 10, 7));
+		$goals->addGoal(7, new LookAtPlayerGoal($this, 8.0, 0.02));
+		$goals->addGoal(7, new RandomLookAroundGoal($this));
+
+		// Zombie::postInit addr 0x0052e490
+		$targets->addGoal(1, new HurtByTargetGoal($this, false));
+		$targets->addGoal(2, new NearestAttackableTargetGoal($this, Player::class, 16.0, 0, true, false));
+		$targets->addGoal(2, new NearestAttackableTargetGoal($this, Villager::class, 16.0, 0, true, false));
+	}
+
 	const NETWORK_ID = 32;
 
 	public $width = 0.6;
 	public $length = 0.6;
-	public $height = 1.8;
+	public $height = 1.95;
+
+	/*
+	 * Humanoid rig: every player-model mob (Zombie and its ZombieVillager
+	 * / Husk children) returns the fixed 1.62 in the 0.14-0.15 client
+	 * engine (Entity::getEyeHeight override, same constant as the player
+	 * - the rig IS the player model), not height * 0.85. Sending
+	 * 1.95 * 0.85 = 1.6575 floats the client's copy 0.0375 above the
+	 * ground; those clients run their own gravity on remote entities,
+	 * so every per-tick MoveEntity pops it back up mid-fall - the mob
+	 * visibly vibrates in y and its client-side fall distance grows
+	 * without bound while it walks (the fall-damage flash on every
+	 * pause). With the exact eye height the client's feet land on the
+	 * block surface and nothing fights.
+	 */
+	public function getVanillaEyeHeight(){
+		return 1.62;
+	}
+
+	/** Vanilla MOVEMENT_SPEED attribute (Java registerAttributes) */
+	protected $movementSpeed = 0.23;
 
 	public $dropExp = [5, 5];
-	
-	public $drag = 0.2;
-	public $gravity = 0.3;
-	
+
+	/*
+	 * The legacy build carried drag = 0.2 / gravity = 0.3 overrides
+	 * here, which crushed the 0.42 auto-step jump to a 0.5 block hop -
+	 * zombies could never clear a 1-block step and bounced at its face
+	 * forever. Vanilla Mob gravity is 0.08 with 0.02 drag (Living).
+	 */
+
 	private $moveDirection = null; //移动方向
 	private $moveSpeed = 0.2; //移动速度
 	private $hated = false; //仇恨的玩家

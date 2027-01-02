@@ -11,9 +11,9 @@ Client Target: 0.14.0 - 1.1.7
 
 ## Feature of this API
 
- - Vanilla 0.14.3 World Gen(almost 1:1 identical still not pushed to the repo cuz still has a LOT of bugs)
- - Vanilla 0.14.3 redstone behaviour(not implemented)
- - Vanilla 0.14.3 Mob AI(not implemented)
+ - almost 1:1 0.14.3 vanila world generation
+ - working map
+ - mob ai and it interaction(make an issue if u found one)
 
 *NOTE: EXPECT BUG*
 
